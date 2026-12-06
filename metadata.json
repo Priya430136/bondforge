@@ -1,0 +1,6 @@
+{
+  "name": "BondForge",
+  "description": "High-Precision Bond Pricing and Analytics Engine for deterministic fixed-income valuation, cash-flow schedules, risk metrics, and configurable price elasticity of demand.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
