@@ -10,6 +10,9 @@ Deterministic, auditable fixed-income valuation, cash-flow schedule generation, 
 - **Testing**: Pytest, Hypothesis (property-based financial invariants), Locust (load testing)
 - **Deployment**: Docker & Docker Compose
 
+The frontend npm package is named `bondforge`; the frontend lockfile is kept in sync
+with `package.json`.
+
 ## Quick Start (Docker Compose)
 
 ```bash
@@ -18,7 +21,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-- Frontend UI: `http://localhost:3000`
+- Frontend UI (default): `http://localhost:3000` (change the port to match `FRONTEND_PORT` in `.env`)
 - FastAPI OpenAPI Docs: `http://localhost:8000/docs`
 
 ## One-command sample evaluation
@@ -94,8 +97,34 @@ VITE_API_PROXY_TARGET=http://127.0.0.1:8000
 ```bash
 cd backend
 pip install --require-hashes -r requirements-dev.lock
-pytest
+python -m pytest -o addopts="" -v
 ```
+
+## Verification and measured benchmarks
+
+Verified on Python 3.12.16 in a Linux container on Docker Desktop / WSL2 (x86_64;
+12 CPUs and 7.61 GiB reported to the container). The complete backend suite passed:
+103 passed, 0 failed, 0 skipped (13.43 seconds). Frontend `npm ci`, `npm run lint`,
+and `npm run build` also passed. Full bond pricing references and Compose workflow
+results are in [FINANCIAL_VALIDATION_REPORT.md](./FINANCIAL_VALIDATION_REPORT.md).
+
+`backend/benchmarks/benchmark_engine.py` measured 500 warmed single-bond valuations:
+mean 1.3976 ms, p50 0.9042 ms, p95 3.8630 ms, p99 6.7785 ms, 715 valuations/s.
+Its synthetic batch measurements were:
+
+| Batch size | Decimal total / throughput | NumPy total / throughput | Peak traced heap (Decimal / NumPy) |
+| ---: | ---: | ---: | ---: |
+| 100 | 511.85 ms / 195.4 per s | 25.71 ms / 3,890.0 per s | 3.03 / 0.82 MiB |
+| 1,000 | 4,986.90 ms / 200.5 per s | 194.06 ms / 5,153.1 per s | 23.32 / 7.39 MiB |
+| 10,000 | 50,660.51 ms / 197.4 per s | 1,309.03 ms / 7,639.2 per s | 200.23 / 9.54 MiB |
+
+These are one synthetic in-process run, not a production service SLA or a statistically
+repeated benchmark. The database microbenchmarks use in-memory SQLite, not PostgreSQL;
+for example, filtered bond listing averaged 3.565 ms over 50 iterations and persisting
+50 runs with 20 cash flows each averaged 5.388 ms per run. In a separate real Compose
+UI smoke run, one registered bond valuation reported 2.50 ms engine compute time and
+a one-item exact batch reported 11.61 ms. Workload, hardware, caching, and container
+limits affect all measurements; no external baseline was tested.
 
 ### Backend environment variables
 

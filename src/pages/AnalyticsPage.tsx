@@ -973,7 +973,7 @@ export function AnalyticsPage({ initialBondId, onNavigate }: AnalyticsPageProps)
                           }`}
                         >
                           {deltaNum > 0 ? '+' : ''}
-                          {formatPercent(s.pct_change, 3)}
+                          {formatNumber(s.pct_change, 3)}%
                         </td>
                         <td className="py-2 pr-3 text-right text-slate-400">
                           {formatNumber(s.duration_approx_error, 4)}
