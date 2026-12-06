@@ -9,6 +9,7 @@
 - The first locked install exposed an unmarked Windows-only `pywin32==312` entry that prevented installation on Linux. The entry in `backend/requirements-dev.lock` now has the marker `; sys_platform == "win32"`; the existing hashes remain. The locked install then succeeded in the Linux Python 3.12 container.
 - Test command semantics: `python -m pytest -o addopts="" -v`. The Windows-to-container shell transport did not pass the `-o` argument correctly, so the suite was invoked through `pytest.main()` inside the same Python 3.12 container with equivalent arguments `-o addopts= -v`.
 - **103 collected; 103 passed; 0 failed; 0 skipped** (11.81 seconds). There were no failure messages because no tests failed.
+- Final review rerun on Python 3.12.6: **111 collected; 111 passed; 0 failed; 0 skipped** (20.34 seconds). This includes eight new independent Decimal API reference cases in `backend/tests/integration/test_independent_reference_pricing.py`.
 
 ## Independent bond price checks
 
@@ -20,6 +21,23 @@ The references below were evaluated independently using the present-value formul
 | 2 - Discount | Face 1,000; coupon 8%; annual; 4 years; yield 10% | `sum(80/(1.10)^t, t=1..4) + 1000/(1.10)^4` = **936.602691073014138379** | **936.60269107** | **-0.000000003014138379** | PASS |
 | 3 - Premium | Face 1,000; coupon 8%; annual; 4 years; yield 6% | `sum(80/(1.06)^t, t=1..4) + 1000/(1.06)^4` = **1,069.302112253993134258** | **1,069.30211225** | **-0.000000003993134258** | PASS |
 | 4 - Zero coupon | Face 1,000; 10 years; yield 5.5%; annual compounding | `1000/(1.055)^10` = **585.430579427606894103** | **585.43057943** | **+0.000000002393105897** | PASS |
+
+## Additional independent convention reference cases
+
+Eight Decimal references independently construct coupon amounts, accrual, payment times, and the periodic discounted-cash-flow sum from the explicit schedule dates and conventions. Tests call `/api/v1/pricing/calculate` with `persist=false`, then compare returned prices, accrued interest, and cash-flow details. Price and AI tolerance is 5e-8; time tolerance is 1e-10 years.
+
+| Case | Reference clean | BondForge clean | Reference dirty | BondForge dirty | Reference AI | Result |
+|---|---:|---:|---:|---:|---:|---|
+| Semiannual ICMA, between coupon dates | 1032.63813562 | 1032.63813562 | 1052.52763838 | 1052.52763838 | 19.88950276 | PASS |
+| Semiannual ACT/365, nonzero accrued interest | 1016.08754957 | 1016.08754957 | 1035.59439889 | 1035.59439889 | 19.50684932 | PASS |
+| Semiannual coupon-date par | 1000.00000000 | 1000.00000000 | 1000.00000000 | 1000.00000000 | 0 | PASS |
+| Quarterly ICMA | 1016.15793291 | 1016.15793291 | 1029.26904402 | 1029.26904402 | 13.11111111 | PASS |
+| ACT/ACT ISDA across leap year | 1029.46501663 | 1029.46501663 | 1039.30108220 | 1039.30108220 | 9.83606557 | PASS |
+| 30/360 US | 1007.87548311 | 1007.87548311 | 1027.87548311 | 1027.87548311 | 20.00000000 | PASS |
+| ICMA ex-dividend, 10 business days | 1028.92488861 | 1028.92488861 | 1026.27295490 | 1026.27295490 | -2.65193370 | PASS |
+| ICMA short first and last stubs | 1009.09816177 | 1009.09816177 | 1018.87716729 | 1018.87716729 | 9.77900552 | PASS |
+
+In the ex-dividend case, settlement was July 3, 2026; the July 15 coupon was excluded and AI was negative. The stub case used a May 15, 2025 first coupon and a November 15, 2026 last regular coupon, producing a short final period to February 15, 2027. These cases add evidence for the stated inputs only, not every possible schedule or calendar edge case.
 
 ## Financial invariants and repeatability
 
@@ -51,6 +69,6 @@ The negative-yield, very-low-price, and very-high-price checks were exercised th
 ## Limits and conclusion
 
 - The automated test suite and the independent examples passed at the stated tolerances. This supports the tested annual-compounding cases and listed invariants; it does **not** establish correctness for every supported day-count convention, irregular stub, ex-dividend rule, curve, market-data state, or extreme input.
-- The coupon-date direct checks have zero accrued interest. A separate independent non-coupon-date calculation with nonzero accrued interest remains unverified here, despite existing automated tests covering accrued-interest cases.
+- The eight additional independent references cover non-coupon-date settlement, nonzero accrued interest, semiannual and quarterly schedules, ACT/ACT and 30/360, ex-dividend treatment, and short first/last stubs. This finite sample does not establish correctness for all possible dates and convention combinations.
 - No engine defect was established by these checks, so no financial-engine code was changed. The only codebase change made during validation was the platform marker on the Windows-only lock entry so the development lock installs reproducibly on Linux.
 - Results were obtained against the running BondForge API in this workspace. API/version identity was not cryptographically pinned during this run.

@@ -39,6 +39,13 @@ price and risk fields. Startup is bounded to three minutes; whether a cold build
 finishes within that limit depends on the machine and its network/cache state. The
 services remain running after the sample; stop them with `docker compose down`.
 
+At final review on Windows, the sample run exceeded the 180-second limit during the
+frontend image's uncached `npm ci` build step. Existing BondForge containers remained
+healthy; a newly built frontend plus API sample was not verified within three minutes
+on that run. The same sample request sent directly to the already-running API did
+price successfully (clean 1010.80136206, dirty 1042.08589244); this does not validate
+cold startup time.
+
 ## Architecture and execution flow
 
 The React application calls the FastAPI `/api/v1` routes through the Vite development
@@ -58,6 +65,8 @@ for the test suite entry point.
 Docker uses lockfile-based frontend and backend installs. A one-shot migration service waits
 for PostgreSQL health and must finish successfully before FastAPI starts; frontend routing
 waits for the backend readiness check. Host ports bind to loopback by default.
+The application dependencies are locked, but Docker base images use mutable version tags
+rather than immutable digests, so a later image rebuild may pick up upstream patch changes.
 
 ## Running Locally with Separate Processes
 
@@ -102,11 +111,12 @@ python -m pytest -o addopts="" -v
 
 ## Verification and measured benchmarks
 
-Verified on Python 3.12.16 in a Linux container on Docker Desktop / WSL2 (x86_64;
-12 CPUs and 7.61 GiB reported to the container). The complete backend suite passed:
-103 passed, 0 failed, 0 skipped (13.43 seconds). Frontend `npm ci`, `npm run lint`,
-and `npm run build` also passed. Full bond pricing references and Compose workflow
-results are in [FINANCIAL_VALIDATION_REPORT.md](./FINANCIAL_VALIDATION_REPORT.md).
+The final backend suite ran on Python 3.12.6 on Windows: 111 passed, 0 failed, 0
+skipped (20.34 seconds). Frontend `npm ci`, `npm run lint`, and `npm run build` also
+passed. The one-command sample evaluation was attempted; the uncached frontend Docker
+dependency-install step exceeded its 180-second deadline. Full bond pricing references
+and earlier Compose workflow results are in
+[FINANCIAL_VALIDATION_REPORT.md](./FINANCIAL_VALIDATION_REPORT.md).
 
 `backend/benchmarks/benchmark_engine.py` measured 500 warmed single-bond valuations:
 mean 1.3976 ms, p50 0.9042 ms, p95 3.8630 ms, p99 6.7785 ms, 715 valuations/s.
@@ -124,7 +134,9 @@ for example, filtered bond listing averaged 3.565 ms over 50 iterations and pers
 50 runs with 20 cash flows each averaged 5.388 ms per run. In a separate real Compose
 UI smoke run, one registered bond valuation reported 2.50 ms engine compute time and
 a one-item exact batch reported 11.61 ms. Workload, hardware, caching, and container
-limits affect all measurements; no external baseline was tested.
+limits affect all measurements; no external baseline was tested. A final Windows
+benchmark rerun was interrupted after about four minutes without results, so these
+figures remain the values from the recorded Linux run.
 
 ### Backend environment variables
 
