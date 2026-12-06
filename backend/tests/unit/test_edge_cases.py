@@ -173,6 +173,57 @@ def test_ytm_solver_non_convergence_and_extreme_prices():
         solve_ytm(bond, date(2025, 1, 15), Decimal("0.000001"), allow_negative_yields=True)
 
 
+@pytest.mark.parametrize(
+    "compounding",
+    [
+        CompoundingConvention.ANNUAL,
+        CompoundingConvention.PERIODIC,
+        CompoundingConvention.CONTINUOUS,
+    ],
+)
+@pytest.mark.parametrize("target_kind", ["very_low", "normal", "very_high"])
+def test_ytm_solver_extreme_targets_across_compounding(
+    compounding: CompoundingConvention,
+    target_kind: str,
+):
+    bond = BondSpec(
+        face_value=Decimal("1000"),
+        redemption_value=Decimal("1000"),
+        coupon_rate=Decimal("0.07"),
+        coupon_frequency=CouponFrequency.SEMI_ANNUAL,
+        issue_date=date(2025, 1, 15),
+        dated_date=date(2025, 1, 15),
+        maturity_date=date(2035, 1, 15),
+        day_count_convention=DayCountConvention.ACT_ACT_ICMA,
+        compounding_convention=compounding,
+    )
+    settlement = date(2025, 1, 15)
+    market_yields = {
+        "very_low": Decimal("0.40"),
+        "normal": Decimal("0.07"),
+        "very_high": Decimal("-0.04"),
+    }
+    chosen_yield = market_yields[target_kind]
+
+    valuation = valuate_bond(
+        bond,
+        settlement,
+        flat_yield=chosen_yield,
+        allow_negative_yields=True,
+        include_cashflows=False,
+    )
+    solved = solve_ytm(
+        bond,
+        settlement,
+        valuation.clean_price,
+        price_basis=PriceBasis.CLEAN,
+        tolerance=Decimal("1e-10"),
+        max_iterations=100,
+        allow_negative_yields=True,
+    )
+    assert abs(solved.ytm - chosen_yield) < Decimal("1e-8")
+
+
 def test_malformed_market_curves_and_extrapolation_policies():
     # Empty curve
     with pytest.raises(InvalidTermSheetError):

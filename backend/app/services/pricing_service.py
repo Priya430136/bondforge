@@ -6,9 +6,11 @@ import asyncio
 import logging
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from enum import Enum
 from typing import Any
 
 from pydantic import ValidationError
@@ -21,7 +23,12 @@ from app.domain.cashflows import generate_cashflows
 from app.domain.clean_dirty import valuate_bond
 from app.domain.convexity import calculate_convexity
 from app.domain.duration import calculate_duration
-from app.domain.engine.vectorized import price_batch_vectorized
+from app.domain.engine.vectorized import (
+    VECTOR_PARITY_ABSOLUTE_TOLERANCE,
+    VECTOR_PARITY_RELATIVE_TOLERANCE,
+    VectorizedValuationItem,
+    price_batch_vectorized,
+)
 from app.domain.models import (
     BondSpec,
     BusinessDayConvention,
@@ -54,11 +61,38 @@ def _serialize_decimals(obj: Any) -> Any:
         return format(obj, "f")
     if isinstance(obj, date):
         return obj.isoformat()
+    if isinstance(obj, Enum):
+        return obj.value
     if isinstance(obj, dict):
         return {k: _serialize_decimals(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_serialize_decimals(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_serialize_decimals(v) for v in sorted(obj, key=str)]
     return obj
+
+
+def _replay_input_payload(
+    raw_input_payload: dict[str, Any],
+    bond: BondSpec,
+    curve: YieldCurveSpec | None = None,
+) -> dict[str, Any]:
+    """Keep immutable resolved instruments alongside the original request for audit replay."""
+    context = {
+        "bond": _serialize_decimals(asdict(bond)),
+        "curve": _serialize_decimals(asdict(curve)) if curve is not None else None,
+    }
+    return {
+        **raw_input_payload,
+        "_replay_context": context,
+        "_replay_context_hash": compute_input_hash(context),
+    }
+
+
+def _replay_input_hash(replay_input_payload: dict[str, Any]) -> str:
+    return compute_input_hash(
+        {key: value for key, value in replay_input_payload.items() if key != "_replay_context_hash"}
+    )
 
 
 def calendar_model_to_spec(model: HolidayCalendarModel) -> HolidayCalendarSpec:
@@ -137,6 +171,62 @@ def snapshot_model_to_curve(model: MarketSnapshotModel) -> YieldCurveSpec:
     )
 
 
+def bond_spec_from_replay_snapshot(data: dict[str, Any]) -> BondSpec:
+    calendar_data = data.get("calendar")
+    calendar = None
+    if calendar_data is not None:
+        calendar = HolidayCalendarSpec(
+            code=calendar_data["code"],
+            weekend_days=frozenset(int(day) for day in calendar_data["weekend_days"]),
+            holidays=frozenset(date.fromisoformat(day) for day in calendar_data["holidays"]),
+        )
+    return BondSpec(
+        face_value=Decimal(data["face_value"]),
+        redemption_value=Decimal(data["redemption_value"]),
+        coupon_rate=Decimal(data["coupon_rate"]),
+        coupon_frequency=CouponFrequency(data["coupon_frequency"]),
+        issue_date=date.fromisoformat(data["issue_date"]),
+        dated_date=date.fromisoformat(data["dated_date"]),
+        maturity_date=date.fromisoformat(data["maturity_date"]),
+        day_count_convention=DayCountConvention(data["day_count_convention"]),
+        compounding_convention=CompoundingConvention(data["compounding_convention"]),
+        business_day_convention=BusinessDayConvention(data["business_day_convention"]),
+        schedule_direction=ScheduleDirection(data["schedule_direction"]),
+        adjusted_accrual=bool(data["adjusted_accrual"]),
+        end_of_month=bool(data["end_of_month"]),
+        first_coupon_date=(
+            date.fromisoformat(data["first_coupon_date"]) if data.get("first_coupon_date") else None
+        ),
+        last_coupon_date=(
+            date.fromisoformat(data["last_coupon_date"]) if data.get("last_coupon_date") else None
+        ),
+        ex_dividend_days=int(data["ex_dividend_days"]),
+        currency=data["currency"],
+        isin=data.get("isin"),
+        name=data["name"],
+        calendar=calendar,
+    )
+
+
+def curve_spec_from_replay_snapshot(data: dict[str, Any] | None) -> YieldCurveSpec | None:
+    if data is None:
+        return None
+    return YieldCurveSpec(
+        as_of_date=date.fromisoformat(data["as_of_date"]),
+        points=tuple(
+            YieldCurvePoint(
+                tenor_years=Decimal(point["tenor_years"]),
+                rate=Decimal(point["rate"]),
+            )
+            for point in data["points"]
+        ),
+        interpolation_method=InterpolationMethod(data["interpolation_method"]),
+        extrapolation_policy=ExtrapolationPolicy(data["extrapolation_policy"]),
+        compounding_convention=CompoundingConvention(data["compounding_convention"]),
+        day_count_convention=DayCountConvention(data["day_count_convention"]),
+    )
+
+
 def _extract_item_id(raw: Any, index: int) -> str:
     if isinstance(raw, dict):
         candidate = raw.get("item_id")
@@ -154,6 +244,42 @@ def _format_pydantic_errors(exc: ValidationError) -> list[dict[str, str]]:
         }
         for err in exc.errors()
     ]
+
+
+def _vectorized_parity_mismatches(
+    vectorized: VectorizedValuationItem,
+    decimal_result: dict[str, Any],
+) -> list[str]:
+    fields = (
+        ("dirty_price", vectorized.dirty_price),
+        ("clean_price", vectorized.clean_price),
+        ("accrued_interest", vectorized.accrued_interest),
+        ("macaulay_duration", vectorized.macaulay_duration),
+        ("modified_duration", vectorized.modified_duration),
+        ("convexity", vectorized.convexity),
+        ("dv01", vectorized.dv01),
+    )
+    mismatches: list[str] = []
+    for field, candidate_value in fields:
+        reference = Decimal(decimal_result[field])
+        try:
+            candidate = Decimal(str(candidate_value))
+        except InvalidOperation:
+            mismatches.append(f"{field} is not a valid number")
+            continue
+        if not candidate.is_finite():
+            mismatches.append(f"{field} is non-finite")
+            continue
+        error = abs(candidate - reference)
+        tolerance = max(
+            VECTOR_PARITY_ABSOLUTE_TOLERANCE,
+            VECTOR_PARITY_RELATIVE_TOLERANCE * max(abs(reference), abs(candidate)),
+        )
+        if error > tolerance:
+            mismatches.append(
+                f"{field} error {format(error, 'f')} exceeds tolerance {format(tolerance, 'f')}"
+            )
+    return mismatches
 
 
 class PricingApplicationService:
@@ -194,7 +320,8 @@ class PricingApplicationService:
             include_cashflows=include_schedule or persist,
         )
         elapsed_ms = Decimal(f"{(time.perf_counter() - t0) * 1000:.3f}")
-        input_hash = compute_input_hash(raw_input_payload)
+        replay_input_payload = _replay_input_payload(raw_input_payload, bond, curve)
+        input_hash = _replay_input_hash(replay_input_payload)
 
         serialized_output = _serialize_decimals(asdict(result))
         if not include_schedule:
@@ -225,7 +352,7 @@ class PricingApplicationService:
                     "settlement_date": settlement_date,
                     "engine_version": self.settings.engine_version,
                     "input_hash": input_hash,
-                    "input_payload": _serialize_decimals(raw_input_payload),
+                    "input_payload": _serialize_decimals(replay_input_payload),
                     "clean_price": result.clean_price,
                     "dirty_price": result.dirty_price,
                     "accrued_interest": result.accrued_interest,
@@ -277,7 +404,8 @@ class PricingApplicationService:
             rounding_config=rounding_config,
         )
         elapsed_ms = Decimal(f"{(time.perf_counter() - t0) * 1000:.3f}")
-        input_hash = compute_input_hash(raw_input_payload)
+        replay_input_payload = _replay_input_payload(raw_input_payload, bond)
+        input_hash = _replay_input_hash(replay_input_payload)
         serialized_output = _serialize_decimals(asdict(result))
 
         run_id: str | None = None
@@ -289,7 +417,7 @@ class PricingApplicationService:
                     "settlement_date": settlement_date,
                     "engine_version": self.settings.engine_version,
                     "input_hash": input_hash,
-                    "input_payload": _serialize_decimals(raw_input_payload),
+                    "input_payload": _serialize_decimals(replay_input_payload),
                     "clean_price": result.implied_clean_price,
                     "dirty_price": result.implied_dirty_price,
                     "accrued_interest": result.accrued_interest,
@@ -344,7 +472,8 @@ class PricingApplicationService:
         risk = valuation.risk_metrics
 
         elapsed_ms = Decimal(f"{(time.perf_counter() - t0) * 1000:.3f}")
-        input_hash = compute_input_hash(raw_input_payload)
+        replay_input_payload = _replay_input_payload(raw_input_payload, bond, curve)
+        input_hash = _replay_input_hash(replay_input_payload)
 
         serialized_output: dict[str, Any] = {
             "settlement_date": settlement_date.isoformat(),
@@ -373,7 +502,7 @@ class PricingApplicationService:
                     "settlement_date": settlement_date,
                     "engine_version": self.settings.engine_version,
                     "input_hash": input_hash,
-                    "input_payload": _serialize_decimals(raw_input_payload),
+                    "input_payload": _serialize_decimals(replay_input_payload),
                     "clean_price": valuation.clean_price,
                     "dirty_price": valuation.dirty_price,
                     "accrued_interest": valuation.accrued_interest,
@@ -418,7 +547,8 @@ class PricingApplicationService:
             rounding_config=rounding_config,
         )
         elapsed_ms = Decimal(f"{(time.perf_counter() - t0) * 1000:.3f}")
-        input_hash = compute_input_hash(raw_input_payload)
+        replay_input_payload = _replay_input_payload(raw_input_payload, bond)
+        input_hash = _replay_input_hash(replay_input_payload)
 
         serialized_output = {
             "base_valuation": _serialize_decimals(asdict(base_val)),
@@ -433,7 +563,7 @@ class PricingApplicationService:
                     "settlement_date": settlement_date,
                     "engine_version": self.settings.engine_version,
                     "input_hash": input_hash,
-                    "input_payload": _serialize_decimals(raw_input_payload),
+                    "input_payload": _serialize_decimals(replay_input_payload),
                     "clean_price": base_val.clean_price,
                     "dirty_price": base_val.dirty_price,
                     "accrued_interest": base_val.accrued_interest,
@@ -481,7 +611,8 @@ class PricingApplicationService:
             rounding_config=rounding_config,
         )
         elapsed_ms = Decimal(f"{(time.perf_counter() - t0) * 1000:.3f}")
-        input_hash = compute_input_hash(raw_input_payload)
+        replay_input_payload = _replay_input_payload(raw_input_payload, bond)
+        input_hash = _replay_input_hash(replay_input_payload)
 
         serialized_output: dict[str, Any] = {
             "base_valuation": _serialize_decimals(asdict(base_val)),
@@ -500,7 +631,7 @@ class PricingApplicationService:
                     "settlement_date": settlement_date,
                     "engine_version": self.settings.engine_version,
                     "input_hash": input_hash,
-                    "input_payload": _serialize_decimals(raw_input_payload),
+                    "input_payload": _serialize_decimals(replay_input_payload),
                     "clean_price": base_val.clean_price,
                     "dirty_price": base_val.dirty_price,
                     "accrued_interest": base_val.accrued_interest,
@@ -705,6 +836,8 @@ class PricingApplicationService:
                     "modified_duration": format(val.risk_metrics.modified_duration, "f"),
                     "convexity": format(val.risk_metrics.convexity, "f"),
                     "dv01": format(val.risk_metrics.dv01, "f"),
+                    "calculation_engine": "DECIMAL",
+                    "fallback_reason": None,
                     "error": None,
                 }
             except BondForgeError as exc:
@@ -719,73 +852,143 @@ class PricingApplicationService:
                         "field_errors": [],
                     },
                 }
-            except Exception:
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected exception while pricing batch item",
+                    extra={"item_index": idx, "bond_id": bond_id_str},
+                )
                 return False, {
                     "item_id": item_id,
                     "index": idx,
                     "bond_id": bond_id_str,
                     "status": "CALCULATION_ERROR",
                     "error": {
-                        "code": "CALCULATION_ERROR",
-                        "message": "Unexpected error while pricing bond record.",
+                        "code": "UNEXPECTED_CALCULATION_ERROR",
+                        "message": f"Unexpected {type(exc).__name__} while pricing bond record: {exc}",
                         "field_errors": [],
                     },
                 }
 
-        def _run_work_sync() -> tuple[list[tuple[int, dict[str, Any]]], int, int]:
+        def _vectorize_chunk(
+            chunk: list[tuple[int, str, str | None, BondSpec, date, Decimal, bool]],
+            start: int,
+        ) -> tuple[dict[int, VectorizedValuationItem], dict[int, str]]:
+            vectorized_by_index: dict[int, VectorizedValuationItem] = {}
+            vectorized_errors: dict[int, str] = {}
+            vector_items = [(w[3], w[4], w[5]) for w in chunk]
+            try:
+                vectorized_results = price_batch_vectorized(vector_items, _validated=True)
+                if len(vectorized_results) != len(chunk):
+                    raise RuntimeError(
+                        f"NumPy returned {len(vectorized_results)} results for {len(chunk)} records."
+                    )
+                seen_indices: set[int] = set()
+                for item in vectorized_results:
+                    if item.index < 0 or item.index >= len(chunk) or item.index in seen_indices:
+                        raise RuntimeError(f"NumPy returned invalid item index {item.index}.")
+                    seen_indices.add(item.index)
+                    vectorized_by_index[chunk[item.index][0]] = item
+                return vectorized_by_index, vectorized_errors
+            except Exception as exc:
+                logger.exception(
+                    "Vectorized batch pricing failed; retrying records independently",
+                    extra={"chunk_start": start, "chunk_size": len(chunk)},
+                )
+                for work in chunk:
+                    try:
+                        single_result = price_batch_vectorized(
+                            [(work[3], work[4], work[5])],
+                            _validated=True,
+                        )
+                        if len(single_result) != 1 or single_result[0].index != 0:
+                            raise RuntimeError("NumPy returned an invalid single-record result.")
+                        vectorized_by_index[work[0]] = single_result[0]
+                    except Exception as item_exc:
+                        logger.exception(
+                            "Vectorized batch item failed; using Decimal result",
+                            extra={"item_index": work[0], "bond_id": work[2]},
+                        )
+                        vectorized_errors[work[0]] = f"NumPy {type(item_exc).__name__}: {item_exc}"
+                return vectorized_by_index, vectorized_errors
+
+        def _run_work_sync() -> tuple[list[tuple[int, dict[str, Any]]], int, int, int, int]:
             computed_entries: list[tuple[int, dict[str, Any]]] = []
             ok_count = 0
             calc_err_count = 0
+            vectorized_compared = 0
+            vectorized_fallbacks = 0
             chunk_size = self.settings.batch_chunk_size
+            vector_executor = ThreadPoolExecutor(max_workers=1) if execution_mode == "VECTORIZED_NUMPY" else None
 
-            for start in range(0, len(valid_work), chunk_size):
-                chunk = valid_work[start : start + chunk_size]
-                if execution_mode == "VECTORIZED_NUMPY":
-                    try:
-                        vec_input = [(w[3], w[4], w[5]) for w in chunk]
-                        vec_out = price_batch_vectorized(vec_input, _validated=True)
-                        for w, r in zip(chunk, vec_out, strict=True):
+            try:
+                for start in range(0, len(valid_work), chunk_size):
+                    chunk = valid_work[start : start + chunk_size]
+                    vector_future = (
+                        vector_executor.submit(_vectorize_chunk, chunk, start)
+                        if vector_executor is not None
+                        else None
+                    )
+                    decimal_results = [_price_single(*work) for work in chunk]
+                    vectorized_by_index, vectorized_errors = (
+                        vector_future.result() if vector_future is not None else ({}, {})
+                    )
+
+                    for w, (is_ok, entry) in zip(chunk, decimal_results, strict=True):
+                        if is_ok:
                             ok_count += 1
-                            computed_entries.append(
-                                (
-                                    w[0],
-                                    {
-                                        "item_id": w[1],
-                                        "index": w[0],
-                                        "bond_id": w[2],
-                                        "status": "OK",
-                                        "clean_price": f"{r.clean_price:.8f}",
-                                        "dirty_price": f"{r.dirty_price:.8f}",
-                                        "accrued_interest": f"{r.accrued_interest:.8f}",
-                                        "macaulay_duration": f"{r.macaulay_duration:.8f}",
-                                        "modified_duration": f"{r.modified_duration:.8f}",
-                                        "convexity": f"{r.convexity:.8f}",
-                                        "dv01": f"{r.dv01:.8f}",
-                                        "error": None,
-                                    },
-                                )
-                            )
-                        continue
-                    except Exception:
-                        # Isolate individual failures in this chunk without aborting valid items
-                        pass
+                            if execution_mode == "VECTORIZED_NUMPY":
+                                vectorized = vectorized_by_index.get(w[0])
+                                if vectorized is None:
+                                    reason = vectorized_errors.get(
+                                        w[0],
+                                        "NumPy did not return a result for this record.",
+                                    )
+                                    entry["calculation_engine"] = "DECIMAL_FALLBACK"
+                                    entry["fallback_reason"] = reason
+                                    vectorized_fallbacks += 1
+                                else:
+                                    vectorized_compared += 1
+                                    mismatches = _vectorized_parity_mismatches(vectorized, entry)
+                                    if mismatches:
+                                        reason = "Decimal parity check failed: " + "; ".join(mismatches)
+                                        entry["calculation_engine"] = "DECIMAL_FALLBACK"
+                                        entry["fallback_reason"] = reason
+                                        vectorized_fallbacks += 1
+                                        logger.warning(
+                                            "Vectorized result failed Decimal parity check; using Decimal result: %s",
+                                            reason,
+                                            extra={
+                                                "item_index": w[0],
+                                                "bond_id": w[2],
+                                                "fallback_reason": reason,
+                                            },
+                                        )
+                                    else:
+                                        entry["calculation_engine"] = "NUMPY_PARITY_CHECKED_DECIMAL"
+                        else:
+                            calc_err_count += 1
+                        computed_entries.append((w[0], entry))
+            finally:
+                if vector_executor is not None:
+                    vector_executor.shutdown(wait=True)
 
-                for w in chunk:
-                    is_ok, entry = _price_single(*w)
-                    if is_ok:
-                        ok_count += 1
-                    else:
-                        calc_err_count += 1
-                    computed_entries.append((w[0], entry))
-
-            return computed_entries, ok_count, calc_err_count
+            return computed_entries, ok_count, calc_err_count, vectorized_compared, vectorized_fallbacks
 
         if valid_work:
-            computed_entries, ok_count, calc_err_count = await asyncio.to_thread(_run_work_sync)
+            (
+                computed_entries,
+                ok_count,
+                calc_err_count,
+                vectorized_compared,
+                vectorized_fallbacks,
+            ) = await asyncio.to_thread(_run_work_sync)
             succeeded += ok_count
             calculation_errors += calc_err_count
             for idx, entry in computed_entries:
                 results_by_index[idx] = entry
+        else:
+            vectorized_compared = 0
+            vectorized_fallbacks = 0
 
         final_results = [entry for entry in results_by_index if entry is not None]
         failed = invalid_inputs + calculation_errors
@@ -811,6 +1014,8 @@ class PricingApplicationService:
                 "invalid_inputs": invalid_inputs,
                 "calculation_errors": calculation_errors,
                 "compute_time_ms": elapsed_ms,
+                "vectorized_compared": vectorized_compared,
+                "vectorized_fallbacks": vectorized_fallbacks,
             },
             "results": final_results,
         }

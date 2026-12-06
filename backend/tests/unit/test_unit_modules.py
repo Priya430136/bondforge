@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from app.core.exceptions import (
+    CurveExtrapolationError,
     ElasticityDomainError,
     InvalidTermSheetError,
     YieldConvergenceError,
@@ -23,6 +24,7 @@ from app.domain.accrued_interest import calculate_accrued_interest_detail, compu
 from app.domain.cashflows import compute_remaining_cashflow_times, generate_cashflows
 from app.domain.clean_dirty import calculate_clean_and_dirty_price, valuate_bond
 from app.domain.convexity import calculate_convexity
+from app.domain.conventions.calendars import adjust_business_day
 from app.domain.coupon_schedule import generate_coupon_schedule
 from app.domain.day_count import is_leap_year, year_fraction
 from app.domain.discounting import (
@@ -167,6 +169,30 @@ def test_coupon_schedule_frequencies_and_eom_and_holidays():
     assert periods[-1].is_final_period is True
 
 
+@pytest.mark.parametrize(
+    ("convention", "expected"),
+    [
+        (BusinessDayConvention.UNADJUSTED, date(2026, 1, 30)),
+        (BusinessDayConvention.FOLLOWING, date(2026, 2, 2)),
+        (BusinessDayConvention.MODIFIED_FOLLOWING, date(2026, 1, 29)),
+        (BusinessDayConvention.PRECEDING, date(2026, 1, 29)),
+    ],
+)
+def test_business_day_conventions_adjust_holidays_and_month_end(
+    convention: BusinessDayConvention,
+    expected: date,
+):
+    calendar = HolidayCalendarSpec(
+        code="JAN_END_HOLIDAY",
+        weekend_days=frozenset({5, 6}),
+        holidays=frozenset({date(2026, 1, 30)}),
+    )
+
+    adjusted = adjust_business_day(date(2026, 1, 30), convention, calendar)
+
+    assert adjusted == expected
+
+
 def test_coupon_schedule_forward_vs_backward_rolling_stub_placement():
     # Dated 2025-01-15 to 2026-10-15 (21 months, semiannual -> 3 regular + 1 3-month stub)
     b_back = BondSpec(
@@ -268,6 +294,37 @@ def test_accrued_interest_cum_dividend_vs_ex_dividend():
     assert ex.accrued_days == -2
     assert abs(ex.accrued_interest - (-(Decimal("1000") * Decimal("0.06") * Decimal(2) / Decimal(365)))) < Decimal("1e-24")
     assert compute_accrued_interest(bond, date(2026, 6, 29)) == ex.accrued_interest
+
+
+@pytest.mark.parametrize(
+    ("day_count", "expected_accrued"),
+    [
+        (DayCountConvention.ACT_ACT_ICMA, -(Decimal("1000") * Decimal("0.06") * Decimal("2") / (Decimal("2") * Decimal("181")))),
+        (DayCountConvention.ACT_ACT_ISDA, -(Decimal("1000") * Decimal("0.06") * Decimal("2") / Decimal("365"))),
+        (DayCountConvention.ACT_365_FIXED, -(Decimal("1000") * Decimal("0.06") * Decimal("2") / Decimal("365"))),
+        (DayCountConvention.ACT_360, -(Decimal("1000") * Decimal("0.06") * Decimal("2") / Decimal("360"))),
+        (DayCountConvention.THIRTY_360_US, -(Decimal("1000") * Decimal("0.06") * Decimal("2") / Decimal("360"))),
+        (DayCountConvention.THIRTY_E_360, -(Decimal("1000") * Decimal("0.06") * Decimal("2") / Decimal("360"))),
+    ],
+)
+def test_ex_dividend_accrued_across_supported_day_counts(
+    day_count: DayCountConvention,
+    expected_accrued: Decimal,
+) -> None:
+    bond = BondSpec(
+        face_value=Decimal("1000"),
+        redemption_value=Decimal("1000"),
+        coupon_rate=Decimal("0.06"),
+        coupon_frequency=CouponFrequency.SEMI_ANNUAL,
+        issue_date=date(2026, 1, 1),
+        dated_date=date(2026, 1, 1),
+        maturity_date=date(2028, 1, 1),
+        day_count_convention=day_count,
+        ex_dividend_days=5,
+    )
+    ex = calculate_accrued_interest_detail(bond, date(2026, 6, 29))
+    assert ex.is_ex_dividend is True
+    assert abs(ex.accrued_interest - expected_accrued) < Decimal("1e-24")
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +433,33 @@ def test_bond_price_matches_independent_closed_form_annuity_and_curve_interpolat
         )
         c_price = price_bond_from_curve(bond_ann, date(2025, 1, 15), curve)
         assert abs(c_price.dirty_price - Decimal("1000")) < Decimal("1e-10")
+
+
+def test_zero_curve_interpolation_and_flat_or_rejected_extrapolation():
+    flat = YieldCurveSpec(
+        as_of_date=date(2026, 1, 1),
+        points=(
+            YieldCurvePoint(Decimal("1"), Decimal("0.03")),
+            YieldCurvePoint(Decimal("3"), Decimal("0.07")),
+        ),
+        interpolation_method=InterpolationMethod.LINEAR_ZERO,
+        extrapolation_policy=ExtrapolationPolicy.FLAT,
+    )
+
+    assert interpolate_zero_rate(flat, Decimal("2")) == Decimal("0.05")
+    assert interpolate_zero_rate(flat, Decimal("0.5")) == Decimal("0.03")
+    assert interpolate_zero_rate(flat, Decimal("4")) == Decimal("0.07")
+
+    reject = YieldCurveSpec(
+        as_of_date=flat.as_of_date,
+        points=flat.points,
+        interpolation_method=InterpolationMethod.LINEAR_ZERO,
+        extrapolation_policy=ExtrapolationPolicy.REJECT,
+    )
+    with pytest.raises(CurveExtrapolationError):
+        interpolate_zero_rate(reject, Decimal("0.5"))
+    with pytest.raises(CurveExtrapolationError):
+        interpolate_zero_rate(reject, Decimal("4"))
 
 
 # ---------------------------------------------------------------------------
@@ -569,3 +653,87 @@ def test_demand_elasticity_models_independent_formulas():
     )
     expected_ye = Decimal("1.5") * base_val.risk_metrics.modified_duration
     assert abs(pts[0].yield_elasticity_of_demand - expected_ye) < Decimal("1e-6")
+
+
+@pytest.mark.parametrize(
+    "compounding",
+    [
+        CompoundingConvention.ANNUAL,
+        CompoundingConvention.PERIODIC,
+        CompoundingConvention.CONTINUOUS,
+    ],
+)
+def test_log_linear_curve_interpolation_respects_compounding(compounding: CompoundingConvention):
+    curve = YieldCurveSpec(
+        as_of_date=date(2026, 1, 1),
+        points=(
+            YieldCurvePoint(Decimal("1"), Decimal("0.04")),
+            YieldCurvePoint(Decimal("2"), Decimal("0.06")),
+        ),
+        interpolation_method=InterpolationMethod.LOG_LINEAR_DF,
+        extrapolation_policy=ExtrapolationPolicy.REJECT,
+        compounding_convention=compounding,
+    )
+
+    t = Decimal("1.5")
+    r1 = Decimal("0.04")
+    r2 = Decimal("0.06")
+    if compounding == CompoundingConvention.CONTINUOUS:
+        ln_df1 = -r1
+        ln_df2 = -r2 * Decimal("2")
+    else:
+        ln_df1 = (-(Decimal("1") + r1).ln())
+        ln_df2 = -(Decimal("2") * (Decimal("1") + r2).ln())
+
+    ln_df = ln_df1 + Decimal("0.5") * (ln_df2 - ln_df1)
+    if compounding == CompoundingConvention.CONTINUOUS:
+        expected = -ln_df / t
+    else:
+        expected = (-ln_df / t).exp() - Decimal("1")
+
+    actual = interpolate_zero_rate(curve, t)
+    assert abs(actual - expected) < Decimal("1e-12")
+
+
+def test_three_day_short_stub_is_not_treated_as_regular():
+    bond = BondSpec(
+        face_value=Decimal("1000"),
+        redemption_value=Decimal("1000"),
+        coupon_rate=Decimal("0.06"),
+        coupon_frequency=CouponFrequency.SEMI_ANNUAL,
+        issue_date=date(2026, 1, 1),
+        dated_date=date(2026, 1, 1),
+        first_coupon_date=date(2026, 1, 4),
+        maturity_date=date(2027, 1, 1),
+        day_count_convention=DayCountConvention.ACT_ACT_ICMA,
+    )
+    periods = generate_coupon_schedule(bond)
+    assert periods[0].stub_type == StubType.SHORT_FIRST
+    assert periods[0].is_stub is True
+
+
+def test_act_act_icma_when_issued_settlement_before_dated_date():
+    bond = BondSpec(
+        face_value=Decimal("1000"),
+        redemption_value=Decimal("1000"),
+        coupon_rate=Decimal("0.06"),
+        coupon_frequency=CouponFrequency.SEMI_ANNUAL,
+        issue_date=date(2025, 1, 1),
+        dated_date=date(2025, 7, 1),
+        maturity_date=date(2026, 7, 1),
+        day_count_convention=DayCountConvention.ACT_ACT_ICMA,
+    )
+    settlement = date(2025, 6, 1)
+    remaining = compute_remaining_cashflow_times(bond, settlement)
+    assert remaining
+    first_time = remaining[0][1]
+    expected_days = Decimal((date(2026, 1, 1) - settlement).days)
+    expected_reference_days = Decimal((date(2026, 1, 1) - bond.dated_date).days)
+    assert first_time == expected_days / (Decimal(2) * expected_reference_days)
+
+    accrued = calculate_accrued_interest_detail(bond, settlement)
+    assert accrued.accrued_interest == Decimal("0")
+    assert accrued.accrued_day_count_fraction == Decimal("0")
+
+    valuation = valuate_bond(bond, settlement, flat_yield=Decimal("0.06"))
+    assert valuation.dirty_price.is_finite() and valuation.dirty_price > Decimal("0")

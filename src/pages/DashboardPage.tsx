@@ -37,6 +37,7 @@ import {
 export type NavPage =
   | 'dashboard'
   | 'bonds'
+  | 'market-data'
   | 'calculator'
   | 'analytics'
   | 'batch'

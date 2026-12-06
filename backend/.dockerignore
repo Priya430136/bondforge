@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.hypothesis
+.coverage
+htmlcov
+tests
+benchmarks
+load_tests
+requirements-dev.lock

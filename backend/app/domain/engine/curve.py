@@ -8,6 +8,7 @@ from app.core.exceptions import (
 )
 from app.domain.discounting import discount_factor_and_derivatives
 from app.domain.models import (
+    CompoundingConvention,
     CouponFrequency,
     ExtrapolationPolicy,
     InterpolationMethod,
@@ -108,10 +109,17 @@ def interpolate_zero_rate(curve: YieldCurveSpec, tenor_years: Decimal) -> Decima
                 w = (tenor_years - t1) / (t2 - t1)
                 ln_df = df1.ln() + w * (df2.ln() - df1.ln())
                 df_t = ln_df.exp()
-                # Convert interpolated DF back to equivalent annual/continuous zero rate
-                if curve.compounding_convention.value == "CONTINUOUS":
+                del df_t
+                if curve.compounding_convention == CompoundingConvention.CONTINUOUS:
                     return -ln_df / tenor_years
-                return ((-ln_df / tenor_years).exp()) - Decimal("1")
+                if curve.compounding_convention in (
+                    CompoundingConvention.ANNUAL,
+                    CompoundingConvention.PERIODIC,
+                ):
+                    # A curve specification has no coupon-frequency field. PERIODIC
+                    # and ANNUAL therefore use the annual effective base in this
+                    # implementation: DF(t) = (1 + r)^(-t).
+                    return ((-ln_df / tenor_years).exp()) - Decimal("1")
 
     if curve.interpolation_method == InterpolationMethod.CUBIC_SPLINE_ZERO:
         xs = [p.tenor_years for p in pts]

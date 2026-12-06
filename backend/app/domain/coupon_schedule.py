@@ -38,7 +38,10 @@ def _classify_period(
     expected_from_start = add_months(period_start, months_step, end_of_month=end_of_month)
     diff_days = (period_end - expected_from_start).days
 
-    if abs(diff_days) <= 3:
+    # Stub classification is determined from contractual boundary dates, not
+    # from a calendar-day tolerance. add_months preserves month-end semantics,
+    # so equality means the interval is exactly one regular coupon period.
+    if period_end == expected_from_start:
         return StubType.REGULAR, period_start, period_end
 
     if is_first:

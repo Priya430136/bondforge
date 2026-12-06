@@ -395,7 +395,13 @@ class BatchPricingRequest(StrictSchema):
             "Each record is validated independently."
         ),
     )
-    execution_mode: Literal["EXACT_DECIMAL", "VECTORIZED_NUMPY"] = "EXACT_DECIMAL"
+    execution_mode: Literal["EXACT_DECIMAL", "VECTORIZED_NUMPY"] = Field(
+        default="EXACT_DECIMAL",
+        description=(
+            "VECTORIZED_NUMPY runs the float64 engine and checks every result against Decimal; "
+            "response prices and risk metrics always come from the authoritative Decimal engine."
+        ),
+    )
 
 
 class BatchItemErrorOut(ResponseSchema):
@@ -416,6 +422,18 @@ class BatchItemResultOut(ResponseSchema):
     modified_duration: str | None = None
     convexity: str | None = None
     dv01: str | None = None
+    calculation_engine: Literal[
+        "DECIMAL",
+        "NUMPY_PARITY_CHECKED_DECIMAL",
+        "DECIMAL_FALLBACK",
+    ] | None = Field(
+        default=None,
+        description="Decimal is authoritative; NUMPY_PARITY_CHECKED_DECIMAL means float64 parity passed.",
+    )
+    fallback_reason: str | None = Field(
+        default=None,
+        description="Reason Decimal was used after vectorized calculation failed or exceeded tolerance.",
+    )
     error: BatchItemErrorOut | None = None
 
 
@@ -426,6 +444,14 @@ class BatchSummaryOut(ResponseSchema):
     invalid_inputs: int
     calculation_errors: int
     compute_time_ms: str
+    vectorized_compared: int = Field(
+        default=0,
+        description="Vectorized results successfully compared against Decimal results.",
+    )
+    vectorized_fallbacks: int = Field(
+        default=0,
+        description="Records where vectorized results failed or did not pass Decimal parity.",
+    )
 
 
 class BatchPricingResponse(ResponseSchema):
@@ -639,6 +665,11 @@ class ElasticitySpecIn(StrictSchema):
         )
 
 
+class ElasticityConfigWriteRequest(StrictSchema):
+    name: str = Field(..., min_length=2, max_length=128)
+    elasticity_spec: ElasticitySpecIn
+
+
 class ElasticityRequest(StrictSchema):
     bond: BondSpecIn | None = None
     bond_id: UUID | None = None
@@ -715,8 +746,25 @@ class HolidayOut(ResponseSchema):
 class CalendarCreateRequest(StrictSchema):
     code: str = Field(..., min_length=2, max_length=32)
     name: str = Field(..., min_length=2, max_length=128)
-    weekend_days: list[int] = Field(default_factory=lambda: [5, 6])
+    weekend_days: list[int] = Field(default_factory=lambda: [5, 6], max_length=7)
     holidays: list[HolidayIn] = Field(default_factory=list)
+
+    @field_validator("weekend_days")
+    @classmethod
+    def validate_weekend_days(cls, value: list[int]) -> list[int]:
+        if any(day < 0 or day > 6 for day in value):
+            raise ValueError("weekend_days must use ISO weekday numbers from 0 to 6.")
+        if len(set(value)) != len(value):
+            raise ValueError("weekend_days must not contain duplicates.")
+        return value
+
+    @field_validator("holidays")
+    @classmethod
+    def validate_unique_holidays(cls, value: list[HolidayIn]) -> list[HolidayIn]:
+        dates = [holiday.holiday_date for holiday in value]
+        if len(set(dates)) != len(dates):
+            raise ValueError("Holiday dates must be unique within a calendar.")
+        return value
 
 
 class CalendarResponse(ResponseSchema):
@@ -758,6 +806,18 @@ class MarketSnapshotResponse(ResponseSchema):
 
 class PaginatedMarketSnapshotsResponse(ResponseSchema):
     items: list[MarketSnapshotResponse]
+    pagination: PaginationMetaOut
+
+
+class ElasticityConfigResponse(ResponseSchema):
+    id: UUID
+    name: str
+    elasticity_spec: dict[str, Any]
+    created_at: datetime
+
+
+class PaginatedElasticityConfigsResponse(ResponseSchema):
+    items: list[ElasticityConfigResponse]
     pagination: PaginationMetaOut
 
 

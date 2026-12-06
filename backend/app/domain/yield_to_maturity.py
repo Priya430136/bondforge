@@ -55,7 +55,7 @@ def _domain_lower_bound(bond: BondSpec, config: YieldSolverConfig) -> Decimal:
     if not config.allow_negative_yields:
         domain_min = Decimal("0")
     elif bond.compounding_convention == CompoundingConvention.CONTINUOUS:
-        domain_min = Decimal("-4.5")
+        domain_min = Decimal("-5")
     else:
         m = Decimal(compounding_frequency_divisor(bond.coupon_frequency, bond.compounding_convention))
         domain_min = -m + Decimal("0.0001")
@@ -195,8 +195,10 @@ def solve_ytm_raw(
         )
         return dirty - target_dirty_price, d1
 
-    # Deterministic bracket search
-    low = max(low_limit, Decimal("0") if not cfg.allow_negative_yields else Decimal("-0.25"))
+    # Deterministic bracket search. Start near zero, then expand directly
+    # toward the legal yield-domain limits when an extreme target cannot be
+    # bracketed by the initial [-25%, 50%] / [0%, 50%] window.
+    low = max(low_limit, Decimal("-0.25") if cfg.allow_negative_yields else Decimal("0"))
     high = min(high_limit, Decimal("0.50"))
     if low >= high:
         low = low_limit
@@ -205,23 +207,19 @@ def solve_ytm_raw(
     f_low = eval_f_only(low)
     f_high = eval_f_only(high)
 
-    # Expand lower bound toward low_limit if target price exceeds P(low)
-    expand_steps = 0
-    while f_low < Decimal("0") and low > low_limit and expand_steps < 25:
-        low = max(low_limit, (low + low_limit) / Decimal("2") if low < Decimal("0") else low - Decimal("0.25"))
+    while f_low < Decimal("0") and low > low_limit:
+        next_low = max(low_limit, (low + low_limit) / Decimal("2"))
+        if next_low == low:
+            break
+        low = next_low
         f_low = eval_f_only(low)
-        expand_steps += 1
-        if low == low_limit:
-            break
 
-    # Expand upper bound toward high_limit if target price is below P(high)
-    expand_steps = 0
-    while f_high > Decimal("0") and high < high_limit and expand_steps < 30:
-        high = min(high_limit, high * Decimal("2"))
-        f_high = eval_f_only(high)
-        expand_steps += 1
-        if high == high_limit:
+    while f_high > Decimal("0") and high < high_limit:
+        next_high = min(high_limit, high * Decimal("2"))
+        if next_high <= high:
             break
+        high = next_high
+        f_high = eval_f_only(high)
 
     if abs(f_low) <= cfg.tolerance:
         return low, 0, abs(f_low), "BRACKET_EXACT"

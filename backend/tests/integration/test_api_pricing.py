@@ -21,11 +21,15 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.api.v1.endpoints.market_data import _diff_replay_payload
 from app.api.v1.endpoints import system as system_endpoint
 from app.core.config import get_settings
+from app.domain.engine.vectorized import VectorizedValuationItem
 from app.infrastructure.db.models import Base
+from app.infrastructure.db.repositories import BondForgeRepository
 from app.infrastructure.db.session import get_db_session
 from app.main import app
+from app.services import pricing_service as pricing_service_module
 
 
 @pytest_asyncio.fixture
@@ -139,6 +143,159 @@ async def test_bond_registration_pagination_filtering_and_details(client: AsyncC
 
 
 @pytest.mark.asyncio
+async def test_bond_update_and_delete_endpoints(client: AsyncClient):
+    created = await client.post("/api/v1/bonds", json=_sample_bond_payload("IN0020250099"))
+    assert created.status_code == 201
+    bond_id = created.json()["id"]
+
+    updated_payload = {
+        **_sample_bond_payload("IN0020250099"),
+        "name": "Updated Bond Term Sheet",
+        "coupon_rate": "0.08",
+    }
+    updated = await client.put(f"/api/v1/bonds/{bond_id}", json=updated_payload)
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Updated Bond Term Sheet"
+    assert Decimal(updated.json()["coupon_rate"]) == Decimal("0.08")
+
+    deleted = await client.delete(f"/api/v1/bonds/{bond_id}")
+    assert deleted.status_code == 204
+    assert (await client.get(f"/api/v1/bonds/{bond_id}")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_market_calendar_and_snapshot_create_and_list_endpoints(client: AsyncClient):
+    calendar = await client.post(
+        "/api/v1/calendars",
+        json={
+            "code": "TEST_MKT",
+            "name": "Test Market Calendar",
+            "weekend_days": [5, 6],
+            "holidays": [{"holiday_date": "2027-01-01", "description": "Market holiday"}],
+        },
+    )
+    assert calendar.status_code == 201
+    assert calendar.json()["holiday_count"] == 1
+    calendar_id = calendar.json()["id"]
+    retrieved_calendar = await client.get(f"/api/v1/calendars/{calendar_id}")
+    assert retrieved_calendar.status_code == 200
+    assert retrieved_calendar.json()["weekend_days"] == [5, 6]
+    assert retrieved_calendar.json()["holidays"] == [
+        {"holiday_date": "2027-01-01", "description": "Market holiday"}
+    ]
+    calendars = await client.get("/api/v1/calendars")
+    assert calendars.status_code == 200
+    assert any(item["id"] == calendar_id for item in calendars.json()["items"])
+
+    snapshot = await client.post(
+        "/api/v1/market-snapshots",
+        json={
+            "name": "Test Zero Curve",
+            "as_of_date": "2026-12-01",
+            "curve_type": "ZERO_CURVE",
+            "interpolation_method": "LINEAR_ZERO",
+            "extrapolation_policy": "REJECT",
+            "compounding_convention": "ANNUAL",
+            "day_count_convention": "ACT_365_FIXED",
+            "points": [
+                {"tenor_years": "1", "rate": "0.04"},
+                {"tenor_years": "5", "rate": "0.05"},
+            ],
+        },
+    )
+    assert snapshot.status_code == 201
+    snapshot_id = snapshot.json()["id"]
+    retrieved_snapshot = await client.get(f"/api/v1/market-snapshots/{snapshot_id}")
+    assert retrieved_snapshot.status_code == 200
+    assert retrieved_snapshot.json()["points"] == [
+        {"tenor_years": "1.000000", "rate": "0.04000000"},
+        {"tenor_years": "5.000000", "rate": "0.05000000"},
+    ]
+    snapshots = await client.get("/api/v1/market-snapshots")
+    assert snapshots.status_code == 200
+    assert any(item["id"] == snapshot_id for item in snapshots.json()["items"])
+
+
+@pytest.mark.asyncio
+async def test_market_data_api_errors_use_structured_responses(client: AsyncClient):
+    duplicate_calendar = {
+        "code": "DUPLICATE_CAL",
+        "name": "Duplicate Calendar",
+        "weekend_days": [5, 6],
+        "holidays": [],
+    }
+    assert (await client.post("/api/v1/calendars", json=duplicate_calendar)).status_code == 201
+    conflict = await client.post("/api/v1/calendars", json=duplicate_calendar)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "RESOURCE_CONFLICT"
+
+    invalid_calendar = await client.post(
+        "/api/v1/calendars",
+        json={
+            "code": "INVALID_CAL",
+            "name": "Invalid Calendar",
+            "weekend_days": [1, 1],
+            "holidays": [],
+        },
+    )
+    assert invalid_calendar.status_code == 422
+    assert invalid_calendar.json()["error"]["code"] == "REQUEST_VALIDATION_ERROR"
+
+    missing_calendar = await client.get(f"/api/v1/calendars/{uuid.uuid4()}")
+    assert missing_calendar.status_code == 404
+    assert missing_calendar.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    missing_snapshot = await client.get(f"/api/v1/market-snapshots/{uuid.uuid4()}")
+    assert missing_snapshot.status_code == 404
+    assert missing_snapshot.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_elasticity_configuration_crud_endpoints(client: AsyncClient):
+    body = {
+        "name": "Test Elasticity Config",
+        "elasticity_spec": {
+            "model_type": "CONSTANT_ELASTICITY",
+            "price_basis": "CLEAN",
+            "base_price": "1000",
+            "base_quantity": "200",
+            "elasticity_coefficient": "-1.5",
+            "negative_quantity_policy": "CLAMP_ZERO",
+            "is_calibrated_market_data": False,
+            "calibration_note": "Test-only config",
+        },
+    }
+    created = await client.post("/api/v1/elasticity-configs", json=body)
+    assert created.status_code == 201
+    config_id = created.json()["id"]
+    assert created.json()["elasticity_spec"]["base_quantity"] == "200"
+
+    listed = await client.get("/api/v1/elasticity-configs")
+    assert listed.status_code == 200
+    assert any(item["id"] == config_id for item in listed.json()["items"])
+    retrieved = await client.get(f"/api/v1/elasticity-configs/{config_id}")
+    assert retrieved.status_code == 200
+    assert retrieved.json()["elasticity_spec"]["elasticity_coefficient"] == "-1.50000000"
+    assert retrieved.json()["elasticity_spec"]["negative_quantity_policy"] == "CLAMP_ZERO"
+
+    updated_body = {
+        **body,
+        "name": "Updated Elasticity Config",
+        "elasticity_spec": {**body["elasticity_spec"], "base_quantity": "350"},
+    }
+    updated = await client.put(f"/api/v1/elasticity-configs/{config_id}", json=updated_body)
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Updated Elasticity Config"
+    assert updated.json()["elasticity_spec"]["base_quantity"] == "350"
+    persisted_update = await client.get(f"/api/v1/elasticity-configs/{config_id}")
+    assert persisted_update.status_code == 200
+    assert Decimal(persisted_update.json()["elasticity_spec"]["base_quantity"]) == Decimal("350")
+
+    deleted = await client.delete(f"/api/v1/elasticity-configs/{config_id}")
+    assert deleted.status_code == 204
+    assert (await client.get(f"/api/v1/elasticity-configs/{config_id}")).status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_pricing_analytics_schedule_and_deterministic_replay(client: AsyncClient):
     bond_res = await client.post("/api/v1/bonds", json=_sample_bond_payload("IN0020250033"))
     bond_id = bond_res.json()["id"]
@@ -245,6 +402,139 @@ async def test_pricing_analytics_schedule_and_deterministic_replay(client: Async
 
 
 @pytest.mark.asyncio
+async def test_complete_valuation_run_replay(client: AsyncClient):
+    bond_res = await client.post("/api/v1/bonds", json=_sample_bond_payload("IN0020250077"))
+    assert bond_res.status_code == 201
+    bond_id = bond_res.json()["id"]
+
+    requests = [
+        (
+            "/api/v1/analytics/yield",
+            {
+                "bond_id": bond_id,
+                "settlement_date": "2026-04-15",
+                "target_price": "1015.50",
+                "price_basis": "CLEAN",
+                "persist": True,
+            },
+        ),
+        (
+            "/api/v1/analytics/duration",
+            {
+                "bond_id": bond_id,
+                "settlement_date": "2026-04-15",
+                "flat_yield": "0.070",
+                "persist": True,
+            },
+        ),
+        (
+            "/api/v1/analytics/sensitivity",
+            {
+                "bond_id": bond_id,
+                "settlement_date": "2026-04-15",
+                "base_yield": "0.070",
+                "shock_bps": ["-100", "0", "100"],
+                "persist": True,
+            },
+        ),
+        (
+            "/api/v1/analytics/elasticity",
+            {
+                "bond_id": bond_id,
+                "settlement_date": "2026-04-15",
+                "base_yield": "0.070",
+                "elasticity_spec": {
+                    "model_type": "CONSTANT_ELASTICITY",
+                    "price_basis": "CLEAN",
+                    "base_price": "1000",
+                    "base_quantity": "100",
+                    "elasticity_coefficient": "-1.25",
+                },
+                "shock_bps": ["-100", "0", "100"],
+                "persist": True,
+            },
+        ),
+    ]
+
+    for path, payload in requests:
+        response = await client.post(path, json=payload)
+        assert response.status_code == 200
+        run_id = response.json()["run_id"]
+        replay = await client.post(f"/api/v1/valuations/{run_id}/replay")
+        assert replay.status_code == 200
+        assert replay.json()["matches_original"] is True
+        assert replay.json()["field_diffs"] == {}
+
+
+def test_replay_payload_diff_uses_documented_tolerance_and_reports_missing_fields():
+    assert _diff_replay_payload(
+        {"price": "100.000000001"},
+        {"price": "100"},
+    ) == {}
+
+    diffs = _diff_replay_payload(
+        {"price": "100.01", "duration": "4.5"},
+        {"price": "100", "convexity": "12"},
+    )
+    assert diffs["price"]["original"] == "100.01"
+    assert diffs["price"]["replayed"] == "100"
+    assert diffs["duration"]["replayed"] == "<missing>"
+    assert diffs["convexity"]["original"] == "<missing>"
+    assert "tolerance" in diffs["price"]
+
+
+@pytest.mark.asyncio
+async def test_replay_reports_output_mismatch_and_rejects_corrupted_input(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    bond_res = await client.post("/api/v1/bonds", json=_sample_bond_payload("IN0020250088"))
+    valuation_res = await client.post(
+        "/api/v1/pricing/calculate",
+        json={
+            "bond_id": bond_res.json()["id"],
+            "settlement_date": "2026-04-15",
+            "flat_yield": "0.07",
+            "persist": True,
+        },
+    )
+    assert valuation_res.status_code == 200
+    run_id = valuation_res.json()["run_id"]
+
+    original_get = BondForgeRepository.get_valuation_run
+    tamper_mode = {"value": "output"}
+
+    async def get_tampered_run(self, requested_run_id):
+        run = await original_get(self, requested_run_id)
+        if tamper_mode["value"] == "output":
+            run.output_payload["clean_price"] = "999999"
+        elif tamper_mode["value"] == "context":
+            run.input_payload["_replay_context"]["bond"]["coupon_rate"] = "0.09"
+        else:
+            run.input_payload["settlement_date"] = "2026-04-16"
+        return run
+
+    monkeypatch.setattr(BondForgeRepository, "get_valuation_run", get_tampered_run)
+
+    mismatch = await client.post(f"/api/v1/valuations/{run_id}/replay")
+    assert mismatch.status_code == 200
+    mismatch_data = mismatch.json()
+    assert mismatch_data["matches_original"] is False
+    assert mismatch_data["field_diffs"]["clean_price"]["original"] == "999999"
+    assert mismatch_data["field_diffs"]["clean_price"]["replayed"] == valuation_res.json()["clean_price"]
+
+    tamper_mode["value"] = "context"
+    corrupted_context = await client.post(f"/api/v1/valuations/{run_id}/replay")
+    assert corrupted_context.status_code == 422
+    assert corrupted_context.json()["error"]["code"] == "INVALID_TERM_SHEET"
+
+    tamper_mode["value"] = "input"
+    corrupted = await client.post(f"/api/v1/valuations/{run_id}/replay")
+    assert corrupted.status_code == 422
+    assert corrupted.json()["error"]["code"] == "INVALID_TERM_SHEET"
+
+
+@pytest.mark.asyncio
 async def test_batch_pricing_parity_and_independent_fault_isolation(client: AsyncClient):
     bond_res = await client.post("/api/v1/bonds", json=_sample_bond_payload("IN0020250044"))
     registered_id = bond_res.json()["id"]
@@ -303,7 +593,91 @@ async def test_batch_pricing_parity_and_independent_fault_isolation(client: Asyn
     assert res_vec.status_code == 200
     data_vec = res_vec.json()
     assert data_vec["summary"]["succeeded"] == 2
+    assert data_vec["summary"]["vectorized_compared"] == 2
+    assert data_vec["summary"]["vectorized_fallbacks"] == 0
+    assert data_vec["results"][0]["calculation_engine"] == "NUMPY_PARITY_CHECKED_DECIMAL"
+    assert data_vec["results"][4]["calculation_engine"] == "NUMPY_PARITY_CHECKED_DECIMAL"
+    assert data_vec["results"][1]["status"] == "INVALID_INPUT"
+    assert data_vec["results"][2]["error"]["code"] == "INVALID_SETTLEMENT_DATE"
+    assert data_vec["results"][3]["error"]["code"] == "RESOURCE_NOT_FOUND"
     assert abs(Decimal(data_vec["results"][4]["dirty_price"]) - Decimal(indiv2["dirty_price"])) < Decimal("1e-6")
+
+
+@pytest.mark.asyncio
+async def test_batch_vectorized_fallback_and_unexpected_errors_are_reported(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    items = [
+        {
+            "item_id": f"valid-{index}",
+            "bond": _sample_bond_payload(None),
+            "settlement_date": "2026-04-15",
+            "flat_yield": "0.07",
+        }
+        for index in range(2)
+    ]
+
+    def return_non_parity(*args, **kwargs):
+        return [
+            VectorizedValuationItem(
+                index=index,
+                dirty_price=0.0,
+                clean_price=0.0,
+                accrued_interest=0.0,
+                macaulay_duration=0.0,
+                modified_duration=0.0,
+                convexity=0.0,
+                dv01=0.0,
+            )
+            for index in range(len(args[0]))
+        ]
+
+    monkeypatch.setattr(pricing_service_module, "price_batch_vectorized", return_non_parity)
+    parity_response = await client.post(
+        "/api/v1/pricing/batch",
+        json={"execution_mode": "VECTORIZED_NUMPY", "items": items[:1]},
+    )
+    parity_data = parity_response.json()
+    assert parity_response.status_code == 200
+    assert parity_data["summary"]["vectorized_compared"] == 1
+    assert parity_data["summary"]["vectorized_fallbacks"] == 1
+    assert parity_data["results"][0]["calculation_engine"] == "DECIMAL_FALLBACK"
+    assert "Decimal parity check failed" in parity_data["results"][0]["fallback_reason"]
+
+    def fail_vectorized(*args, **kwargs):
+        raise RuntimeError("simulated NumPy failure")
+
+    monkeypatch.setattr(pricing_service_module, "price_batch_vectorized", fail_vectorized)
+    vectorized_response = await client.post(
+        "/api/v1/pricing/batch",
+        json={"execution_mode": "VECTORIZED_NUMPY", "items": items},
+    )
+    assert vectorized_response.status_code == 200
+    vectorized_data = vectorized_response.json()
+    assert vectorized_data["summary"]["succeeded"] == 2
+    assert vectorized_data["summary"]["vectorized_compared"] == 0
+    assert vectorized_data["summary"]["vectorized_fallbacks"] == 2
+    for result in vectorized_data["results"]:
+        assert result["calculation_engine"] == "DECIMAL_FALLBACK"
+        assert "simulated NumPy failure" in result["fallback_reason"]
+    assert "Vectorized batch pricing failed" in caplog.text
+
+    def fail_decimal(*args, **kwargs):
+        raise RuntimeError("simulated Decimal engine failure")
+
+    monkeypatch.setattr(pricing_service_module, "valuate_bond", fail_decimal)
+    exact_response = await client.post(
+        "/api/v1/pricing/batch",
+        json={"execution_mode": "EXACT_DECIMAL", "items": items[:1]},
+    )
+    assert exact_response.status_code == 200
+    exact_result = exact_response.json()["results"][0]
+    assert exact_result["status"] == "CALCULATION_ERROR"
+    assert exact_result["error"]["code"] == "UNEXPECTED_CALCULATION_ERROR"
+    assert "simulated Decimal engine failure" in exact_result["error"]["message"]
+    assert "Unexpected exception while pricing batch item" in caplog.text
 
 
 @pytest.mark.asyncio

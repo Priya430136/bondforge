@@ -62,8 +62,41 @@ class BondModel(Base):
         CheckConstraint("face_value > 0", name="ck_bonds_face_value_pos"),
         CheckConstraint("redemption_value > 0", name="ck_bonds_redemption_value_pos"),
         CheckConstraint("coupon_rate >= 0", name="ck_bonds_coupon_rate_nonneg"),
+        CheckConstraint("coupon_frequency != 0 OR coupon_rate = 0", name="ck_bonds_zero_coupon_rate"),
         CheckConstraint("coupon_frequency IN (0, 1, 2, 4, 12)", name="ck_bonds_frequency_valid"),
+        CheckConstraint("dated_date >= issue_date", name="ck_bonds_dated_after_issue"),
         CheckConstraint("maturity_date > dated_date", name="ck_bonds_maturity_after_dated"),
+        CheckConstraint(
+            "first_coupon_date IS NULL OR "
+            "(first_coupon_date > dated_date AND first_coupon_date <= maturity_date)",
+            name="ck_bonds_first_coupon_range",
+        ),
+        CheckConstraint(
+            "last_coupon_date IS NULL OR "
+            "(last_coupon_date > dated_date AND last_coupon_date < maturity_date)",
+            name="ck_bonds_last_coupon_range",
+        ),
+        CheckConstraint(
+            "first_coupon_date IS NULL OR last_coupon_date IS NULL OR first_coupon_date <= last_coupon_date",
+            name="ck_bonds_coupon_date_order",
+        ),
+        CheckConstraint(
+            "day_count_convention IN "
+            "('ACT_ACT_ICMA', 'ACT_ACT_ISDA', 'ACT_365_FIXED', 'ACT_360', 'THIRTY_360_US', 'THIRTY_E_360')",
+            name="ck_bonds_day_count_valid",
+        ),
+        CheckConstraint(
+            "compounding_convention IN ('PERIODIC', 'ANNUAL', 'CONTINUOUS')",
+            name="ck_bonds_compounding_valid",
+        ),
+        CheckConstraint(
+            "business_day_convention IN ('UNADJUSTED', 'FOLLOWING', 'MODIFIED_FOLLOWING', 'PRECEDING')",
+            name="ck_bonds_business_day_valid",
+        ),
+        CheckConstraint(
+            "schedule_direction IN ('BACKWARD_FROM_MATURITY', 'FORWARD_FROM_ISSUE')",
+            name="ck_bonds_schedule_direction_valid",
+        ),
         CheckConstraint("ex_dividend_days >= 0", name="ck_bonds_ex_div_nonneg"),
         Index("idx_bonds_maturity_date", "maturity_date"),
         Index("idx_bonds_created_at", "created_at"),
@@ -101,7 +134,24 @@ class BondModel(Base):
 
 class MarketSnapshotModel(Base):
     __tablename__ = "market_snapshots"
-    __table_args__ = (Index("idx_market_snapshots_as_of_date", "as_of_date"),)
+    __table_args__ = (
+        CheckConstraint("curve_type IN ('ZERO_CURVE', 'PAR_CURVE')", name="ck_market_curve_type_valid"),
+        CheckConstraint(
+            "interpolation_method IN ('LINEAR_ZERO', 'LOG_LINEAR_DF', 'CUBIC_SPLINE_ZERO')",
+            name="ck_market_interpolation_valid",
+        ),
+        CheckConstraint("extrapolation_policy IN ('REJECT', 'FLAT')", name="ck_market_extrapolation_valid"),
+        CheckConstraint(
+            "compounding_convention IN ('PERIODIC', 'ANNUAL', 'CONTINUOUS')",
+            name="ck_market_compounding_valid",
+        ),
+        CheckConstraint(
+            "day_count_convention IN "
+            "('ACT_ACT_ICMA', 'ACT_ACT_ISDA', 'ACT_365_FIXED', 'ACT_360', 'THIRTY_360_US', 'THIRTY_E_360')",
+            name="ck_market_day_count_valid",
+        ),
+        Index("idx_market_snapshots_as_of_date", "as_of_date"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -152,6 +202,7 @@ class ElasticityConfigModel(Base):
 class ValuationRunModel(Base):
     __tablename__ = "valuation_runs"
     __table_args__ = (
+        CheckConstraint("compute_time_ms >= 0", name="ck_valuation_compute_time_nonneg"),
         Index("idx_valuation_runs_created_at", "created_at"),
         Index("idx_valuation_runs_input_hash", "input_hash"),
         Index("idx_valuation_runs_bond_settlement", "bond_id", "settlement_date"),
@@ -189,6 +240,22 @@ class ValuationRunModel(Base):
 
 class ValuationCashflowModel(Base):
     __tablename__ = "valuation_cashflows"
+    __table_args__ = (
+        CheckConstraint("sequence_no > 0", name="ck_cashflow_sequence_pos"),
+        CheckConstraint("day_count_fraction >= 0", name="ck_cashflow_fraction_nonneg"),
+        CheckConstraint("coupon_amount >= 0", name="ck_cashflow_coupon_nonneg"),
+        CheckConstraint("principal_amount >= 0", name="ck_cashflow_principal_nonneg"),
+        CheckConstraint("total_cashflow >= 0", name="ck_cashflow_total_nonneg"),
+        CheckConstraint(
+            "ABS(total_cashflow - (coupon_amount + principal_amount)) < 0.00000002",
+            name="ck_cashflow_total_matches",
+        ),
+        CheckConstraint(
+            "discount_factor IS NULL OR discount_factor >= 0",
+            name="ck_cashflow_discount_factor_nonneg",
+        ),
+        CheckConstraint("present_value IS NULL OR present_value >= 0", name="ck_cashflow_present_value_nonneg"),
+    )
 
     run_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("valuation_runs.id", ondelete="CASCADE"), primary_key=True

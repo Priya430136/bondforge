@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, Plus, RefreshCw, Search, X } from 'lucide-react';
-import { api, BondForgeApiError, buildBondPayload } from '../api/client';
+import { ChevronLeft, ChevronRight, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { api, BondForgeApiError, bondToFormState, buildBondPayload } from '../api/client';
 import type {
   ApiErrorInfo,
   BondFormState,
@@ -80,6 +80,7 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
 
   // Registration form
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [editingBondId, setEditingBondId] = useState<string | null>(null);
   const [form, setForm] = useState<BondFormState>(INITIAL_FORM);
   const [couponPctInput, setCouponPctInput] = useState('7.25');
   const [submitting, setSubmitting] = useState(false);
@@ -89,6 +90,7 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
   const [selectedBond, setSelectedBond] = useState<RegisteredBond | null>(null);
   const [selectedSchedule, setSelectedSchedule] = useState<ScheduleResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [deletingBondId, setDeletingBondId] = useState<string | null>(null);
 
   const loadBonds = useCallback(async () => {
     setLoading(true);
@@ -147,6 +149,44 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
     }
   };
 
+  const handleEditBond = async (bondId: string) => {
+    setError(null);
+    setFormError(null);
+    try {
+      const bond = await api.getBond(bondId);
+      setForm(bondToFormState(bond));
+      setCouponPctInput((Number(bond.coupon_rate) * 100).toString());
+      setEditingBondId(bond.id);
+      setShowCreateForm(true);
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setError(err.info);
+      else setError({ code: 'BOND_LOAD_ERROR', message: 'Failed to load bond for editing.' });
+    }
+  };
+
+  const handleDeleteBond = async (bond: RegisteredBond) => {
+    if (!window.confirm(`Delete "${bond.name}"? Persisted valuations may prevent deletion.`)) return;
+    setDeletingBondId(bond.id);
+    setError(null);
+    try {
+      await api.deleteBond(bond.id);
+      if (selectedBond?.id === bond.id) {
+        setSelectedBond(null);
+        setSelectedSchedule(null);
+      }
+      if (editingBondId === bond.id) {
+        setShowCreateForm(false);
+        setEditingBondId(null);
+      }
+      await loadBonds();
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setError(err.info);
+      else setError({ code: 'BOND_DELETE_ERROR', message: 'Failed to delete bond instrument.' });
+    } finally {
+      setDeletingBondId(null);
+    }
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -182,18 +222,17 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
     const decimalCoupon = (couponPct / 100).toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0';
     setSubmitting(true);
     try {
-      const created = await api.registerBond(
-        buildBondPayload({
-          ...form,
-          coupon_rate: decimalCoupon,
-        }),
-      );
+      const body = buildBondPayload({ ...form, coupon_rate: decimalCoupon });
+      const saved = editingBondId
+        ? await api.updateBond(editingBondId, body)
+        : await api.registerBond(body);
       setShowCreateForm(false);
+      setEditingBondId(null);
       setForm(INITIAL_FORM);
       setCouponPctInput('7.25');
       setOffset(0);
       await loadBonds();
-      await handleInspectBond(created.id);
+      await handleInspectBond(saved.id);
     } catch (err) {
       if (err instanceof BondForgeApiError) setError(err.info);
       else setError({ code: 'REGISTER_ERROR', message: 'Failed to register bond instrument.' });
@@ -218,7 +257,18 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
           </button>
           <button
             type="button"
-            onClick={() => setShowCreateForm((v) => !v)}
+            onClick={() => {
+              if (showCreateForm) {
+                setShowCreateForm(false);
+                setEditingBondId(null);
+                setForm(INITIAL_FORM);
+                setCouponPctInput('7.25');
+                setFormError(null);
+              } else {
+                setEditingBondId(null);
+                setShowCreateForm(true);
+              }
+            }}
             className={primaryBtnClass}
           >
             {showCreateForm ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
@@ -232,7 +282,7 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
       {/* Registration Form */}
       {showCreateForm && (
         <Panel
-          title="Register New Bond Instrument"
+          title={editingBondId ? 'Update Bond Instrument' : 'Register New Bond Instrument'}
           subtitle="All contractual term-sheet rules are validated before persistence"
         >
           <form onSubmit={handleRegister} className="space-y-4">
@@ -479,11 +529,20 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
             </div>
 
             <div className="flex items-center justify-end gap-2.5 border-t border-slate-800/80 pt-4">
-              <button type="button" onClick={() => setShowCreateForm(false)} className={secondaryBtnClass}>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreateForm(false);
+                  setEditingBondId(null);
+                  setForm(INITIAL_FORM);
+                  setCouponPctInput('7.25');
+                }}
+                className={secondaryBtnClass}
+              >
                 Cancel
               </button>
               <button type="submit" disabled={submitting} className={primaryBtnClass}>
-                {submitting ? 'Registering…' : 'Save Instrument'}
+                {submitting ? (editingBondId ? 'Updating…' : 'Registering…') : editingBondId ? 'Save Changes' : 'Save Instrument'}
               </button>
             </div>
           </form>
@@ -650,6 +709,23 @@ export function BondsPage({ onNavigate }: BondsPageProps) {
                             className="text-xs font-medium text-blue-400 hover:text-blue-300"
                           >
                             Analyze
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleEditBond(bond.id)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-300 hover:text-white"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteBond(bond)}
+                            disabled={deletingBondId === bond.id}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-rose-300 hover:text-rose-200 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            {deletingBondId === bond.id ? 'Deleting…' : 'Delete'}
                           </button>
                         </div>
                       </td>

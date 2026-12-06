@@ -8,8 +8,8 @@ WORKDIR /app
 
 RUN addgroup --system bondforge && adduser --system --ingroup bondforge bondforge
 
-COPY pyproject.toml /app/pyproject.toml
-RUN pip install --upgrade pip && pip install .
+COPY requirements.lock /app/requirements.lock
+RUN pip install --disable-pip-version-check --no-cache-dir --require-hashes -r /app/requirements.lock
 
 COPY alembic.ini /app/alembic.ini
 COPY alembic /app/alembic

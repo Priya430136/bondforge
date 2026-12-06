@@ -19,6 +19,10 @@ from app.domain.validation import (
 
 _DEFAULT_CHUNK_SIZE = 1024
 
+# Batch-service parity limits: abs(error) <= max(1e-7, 1e-10 * max(abs(reference), abs(candidate))).
+VECTOR_PARITY_ABSOLUTE_TOLERANCE = Decimal("1e-7")
+VECTOR_PARITY_RELATIVE_TOLERANCE = Decimal("1e-10")
+
 
 @dataclass(frozen=True, slots=True)
 class VectorizedValuationItem:
@@ -150,8 +154,8 @@ def price_batch_vectorized(
     """
     High-throughput NumPy float64 vectorized bond pricer for homogeneous/padded
     cash-flow matrices. Processes large batches in memory-bounded chunks to keep
-    peak heap usage low while preserving bounded float64 parity against the exact
-    Decimal scalar engine.
+    peak heap usage low. Its float64 outputs are approximate and must be checked
+    against the authoritative Decimal engine before use in financial responses.
     """
     if not items:
         return []

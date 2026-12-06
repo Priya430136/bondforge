@@ -11,7 +11,11 @@ from app.domain.clean_dirty import calculate_clean_and_dirty_price, valuate_bond
 from app.domain.convexity import calculate_convexity
 from app.domain.coupon_schedule import generate_coupon_schedule
 from app.domain.duration import calculate_duration
-from app.domain.engine.vectorized import price_batch_vectorized
+from app.domain.engine.vectorized import (
+    VECTOR_PARITY_ABSOLUTE_TOLERANCE,
+    VECTOR_PARITY_RELATIVE_TOLERANCE,
+    price_batch_vectorized,
+)
 from app.domain.models import (
     BondSpec,
     CompoundingConvention,
@@ -138,6 +142,61 @@ def test_vectorized_numpy_matches_decimal_engine():
         assert abs(Decimal(str(vec[idx].dirty_price)) - dec_val.dirty_price) < Decimal("1e-7")
         assert abs(Decimal(str(vec[idx].modified_duration)) - dec_val.risk_metrics.modified_duration) < Decimal("1e-7")
         assert abs(Decimal(str(vec[idx].convexity)) - dec_val.risk_metrics.convexity) < Decimal("1e-6")
+
+
+def test_vectorized_parity_across_coupon_frequency_day_count_and_compounding():
+    bonds = [
+        _par_bond(),
+        BondSpec(
+            face_value=Decimal("1000"),
+            redemption_value=Decimal("1025"),
+            coupon_rate=Decimal("0"),
+            coupon_frequency=CouponFrequency.ZERO,
+            issue_date=date(2025, 1, 15),
+            dated_date=date(2025, 1, 15),
+            maturity_date=date(2030, 1, 15),
+            day_count_convention=DayCountConvention.ACT_365_FIXED,
+            compounding_convention=CompoundingConvention.ANNUAL,
+        ),
+        BondSpec(
+            face_value=Decimal("1000"),
+            redemption_value=Decimal("1000"),
+            coupon_rate=Decimal("0.0525"),
+            coupon_frequency=CouponFrequency.ANNUAL,
+            issue_date=date(2024, 3, 15),
+            dated_date=date(2024, 3, 15),
+            maturity_date=date(2031, 3, 15),
+            day_count_convention=DayCountConvention.THIRTY_E_360,
+            compounding_convention=CompoundingConvention.CONTINUOUS,
+        ),
+    ]
+    settlement_dates = [date(2026, 4, 10), date(2026, 4, 10), date(2026, 4, 10)]
+    yields = [Decimal("0.071"), Decimal("0.045"), Decimal("0.058")]
+    vectorized = price_batch_vectorized(
+        list(zip(bonds, settlement_dates, yields, strict=True)),
+    )
+
+    fields = (
+        ("dirty_price", lambda value: value.dirty_price),
+        ("clean_price", lambda value: value.clean_price),
+        ("accrued_interest", lambda value: value.accrued_interest),
+        ("macaulay_duration", lambda value: value.risk_metrics.macaulay_duration),
+        ("modified_duration", lambda value: value.risk_metrics.modified_duration),
+        ("convexity", lambda value: value.risk_metrics.convexity),
+        ("dv01", lambda value: value.risk_metrics.dv01),
+    )
+    for index, (bond, settle, yld) in enumerate(zip(bonds, settlement_dates, yields, strict=True)):
+        exact = valuate_bond(bond, settle, flat_yield=yld, include_cashflows=False)
+        vec = vectorized[index]
+        assert vec.index == index
+        for field, exact_value in fields:
+            reference = exact_value(exact)
+            candidate = Decimal(str(getattr(vec, field)))
+            tolerance = max(
+                VECTOR_PARITY_ABSOLUTE_TOLERANCE,
+                VECTOR_PARITY_RELATIVE_TOLERANCE * max(abs(reference), abs(candidate)),
+            )
+            assert abs(candidate - reference) <= tolerance, field
 
 
 def test_decoupled_and_coupled_elasticity():

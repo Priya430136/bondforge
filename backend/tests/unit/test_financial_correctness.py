@@ -26,6 +26,7 @@ from app.domain.models import (
     CompoundingConvention,
     CouponFrequency,
     DayCountConvention,
+    ScheduleDirection,
     StubType,
 )
 
@@ -176,6 +177,28 @@ def test_irregular_short_and_long_stubs_valuation():
     # Sum of PVs equals dirty price
     pv_sum = sum((cf.present_value or Decimal("0") for cf in val.cashflows), Decimal("0"))
     assert abs(pv_sum - val.dirty_price) <= Decimal("1e-6")
+
+
+def test_forward_schedule_identifies_long_final_coupon_stub():
+    bond = BondSpec(
+        face_value=Decimal("1000"),
+        redemption_value=Decimal("1000"),
+        coupon_rate=Decimal("0.06"),
+        coupon_frequency=CouponFrequency.SEMI_ANNUAL,
+        issue_date=date(2025, 1, 15),
+        dated_date=date(2025, 1, 15),
+        last_coupon_date=date(2027, 7, 15),
+        maturity_date=date(2028, 4, 15),
+        day_count_convention=DayCountConvention.ACT_ACT_ICMA,
+        schedule_direction=ScheduleDirection.FORWARD_FROM_ISSUE,
+    )
+
+    periods = generate_coupon_schedule(bond)
+
+    assert periods[-1].accrual_start_date == date(2027, 7, 15)
+    assert periods[-1].accrual_end_date == date(2028, 4, 15)
+    assert periods[-1].stub_type == StubType.LONG_LAST
+    assert periods[-1].is_stub is True
 
 
 def test_different_settlement_dates_including_one_day_to_maturity():

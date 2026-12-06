@@ -2,12 +2,16 @@ import type {
   ApiErrorInfo,
   BatchResponse,
   BondFormState,
+  CalendarWritePayload,
   ConventionsMetadata,
   DurationConvexityResponse,
+  ElasticityConfig,
+  ElasticityConfigWritePayload,
   ElasticityResponse,
   HealthResponse,
   HolidayCalendar,
   MarketSnapshot,
+  MarketSnapshotWritePayload,
   PaginatedResponse,
   ReadyResponse,
   RegisteredBond,
@@ -20,8 +24,6 @@ import type {
   ValuationRunRecord,
   YieldSolveResponse,
 } from './types';
-
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
 
 export const DEFAULT_ROUNDING: RoundingConfig = {
   rounding_mode: 'ROUND_HALF_EVEN',
@@ -42,7 +44,7 @@ export class BondForgeApiError extends Error {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}/api/v1${path}`, {
+  const res = await fetch(`/api/v1${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -121,6 +123,13 @@ export const api = {
   // Bond Management (1, 2, 3)
   registerBond: (body: ReturnType<typeof buildBondPayload>) =>
     requestJson<RegisteredBond>('/bonds', { method: 'POST', body: JSON.stringify(body) }),
+  updateBond: (bondId: string, body: ReturnType<typeof buildBondPayload>) =>
+    requestJson<RegisteredBond>(`/bonds/${encodeURIComponent(bondId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteBond: (bondId: string) =>
+    requestJson<void>(`/bonds/${encodeURIComponent(bondId)}`, { method: 'DELETE' }),
 
   listBonds: (params?: {
     limit?: number;
@@ -142,11 +151,34 @@ export const api = {
   getBond: (bondId: string) => requestJson<RegisteredBond>(`/bonds/${encodeURIComponent(bondId)}`),
 
   // Market Data
+  createCalendar: (body: CalendarWritePayload) =>
+    requestJson<HolidayCalendar>('/calendars', { method: 'POST', body: JSON.stringify(body) }),
+  getCalendar: (calendarId: string) =>
+    requestJson<HolidayCalendar>(`/calendars/${encodeURIComponent(calendarId)}`),
   listCalendars: (limit = 50, offset = 0) =>
     requestJson<PaginatedResponse<HolidayCalendar>>(`/calendars?limit=${limit}&offset=${offset}`),
 
+  createMarketSnapshot: (body: MarketSnapshotWritePayload) =>
+    requestJson<MarketSnapshot>('/market-snapshots', { method: 'POST', body: JSON.stringify(body) }),
+  getMarketSnapshot: (snapshotId: string) =>
+    requestJson<MarketSnapshot>(`/market-snapshots/${encodeURIComponent(snapshotId)}`),
   listMarketSnapshots: (limit = 50, offset = 0) =>
     requestJson<PaginatedResponse<MarketSnapshot>>(`/market-snapshots?limit=${limit}&offset=${offset}`),
+
+  // Saved analytics configurations
+  createElasticityConfig: (body: ElasticityConfigWritePayload) =>
+    requestJson<ElasticityConfig>('/elasticity-configs', { method: 'POST', body: JSON.stringify(body) }),
+  listElasticityConfigs: (limit = 50, offset = 0) =>
+    requestJson<PaginatedResponse<ElasticityConfig>>(`/elasticity-configs?limit=${limit}&offset=${offset}`),
+  getElasticityConfig: (configId: string) =>
+    requestJson<ElasticityConfig>(`/elasticity-configs/${encodeURIComponent(configId)}`),
+  updateElasticityConfig: (configId: string, body: ElasticityConfigWritePayload) =>
+    requestJson<ElasticityConfig>(`/elasticity-configs/${encodeURIComponent(configId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteElasticityConfig: (configId: string) =>
+    requestJson<void>(`/elasticity-configs/${encodeURIComponent(configId)}`, { method: 'DELETE' }),
 
   // Pricing (4, 5 + schedule)
   calculatePrice: (body: {

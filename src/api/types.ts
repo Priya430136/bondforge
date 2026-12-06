@@ -250,6 +250,8 @@ export interface BatchItemResult {
   modified_duration: string | null;
   convexity: string | null;
   dv01: string | null;
+  calculation_engine: 'DECIMAL' | 'NUMPY_PARITY_CHECKED_DECIMAL' | 'DECIMAL_FALLBACK' | null;
+  fallback_reason: string | null;
   error: BatchItemError | null;
 }
 
@@ -263,6 +265,8 @@ export interface BatchResponse {
     invalid_inputs: number;
     calculation_errors: number;
     compute_time_ms: string;
+    vectorized_compared: number;
+    vectorized_fallbacks: number;
   };
   results: BatchItemResult[];
 }
@@ -286,6 +290,48 @@ export interface HolidayCalendar {
   weekend_days: number[];
   holiday_count: number;
   holidays: Array<{ holiday_date: string; description?: string | null }>;
+}
+
+export interface CalendarWritePayload {
+  code: string;
+  name: string;
+  weekend_days: number[];
+  holidays: Array<{ holiday_date: string; description?: string | null }>;
+}
+
+export interface MarketSnapshotWritePayload {
+  name: string;
+  as_of_date: string;
+  curve_type: 'ZERO_CURVE' | 'PAR_CURVE';
+  interpolation_method: InterpolationMethod;
+  extrapolation_policy: ExtrapolationPolicy;
+  compounding_convention: CompoundingConvention;
+  day_count_convention: DayCountConvention;
+  points: Array<{ tenor_years: string; rate: string }>;
+}
+
+export interface ElasticitySpecPayload {
+  model_type: ElasticityModelType;
+  price_basis: PriceBasis;
+  base_price: string;
+  base_quantity: string;
+  elasticity_coefficient?: string | null;
+  piecewise_regimes?: PiecewiseRegime[];
+  negative_quantity_policy: NegativeQuantityPolicy;
+  is_calibrated_market_data?: boolean;
+  calibration_note?: string;
+}
+
+export interface ElasticityConfig {
+  id: string;
+  name: string;
+  elasticity_spec: ElasticitySpecPayload;
+  created_at: string;
+}
+
+export interface ElasticityConfigWritePayload {
+  name: string;
+  elasticity_spec: ElasticitySpecPayload;
 }
 
 export interface ValuationRunRecord {

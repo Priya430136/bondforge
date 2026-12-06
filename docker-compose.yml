@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-bondforge_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - bondforge_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -15,12 +15,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 5s
 
-  backend:
+  migrate:
+    image: bondforge-backend:local
     build:
       context: ./backend
       dockerfile: Dockerfile
-    restart: unless-stopped
+    restart: "no"
     depends_on:
       db:
         condition: service_healthy
@@ -29,10 +31,32 @@ services:
       BONDFORGE_ENV: ${BONDFORGE_ENV:-production}
       BONDFORGE_LOG_LEVEL: ${BONDFORGE_LOG_LEVEL:-INFO}
       BONDFORGE_CORS_ORIGINS: ${BONDFORGE_CORS_ORIGINS:-http://localhost:3000}
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+
+  backend:
+    image: bondforge-backend:local
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-bondforge_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-bondforge}
+      BONDFORGE_ENV: ${BONDFORGE_ENV:-production}
+      BONDFORGE_LOG_LEVEL: ${BONDFORGE_LOG_LEVEL:-INFO}
+      BONDFORGE_CORS_ORIGINS: ${BONDFORGE_CORS_ORIGINS:-http://localhost:3000}
     ports:
-      - "8000:8000"
-    command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
   frontend:
     build:
@@ -40,9 +64,16 @@ services:
       dockerfile: Dockerfile.frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
-      - "3000:80"
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
 
 volumes:
   bondforge_pgdata:

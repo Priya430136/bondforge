@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Download, Plus, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { AlertTriangle, Download, Plus, RefreshCw, Save, SlidersHorizontal, Trash2 } from 'lucide-react';
 import {
   Bar,
   CartesianGrid,
@@ -15,8 +15,10 @@ import { api, BondForgeApiError, buildBondPayload } from '../api/client';
 import type {
   ApiErrorInfo,
   BondFormState,
+  ElasticityConfig,
   ElasticityModelType,
   ElasticityResponse,
+  ElasticitySpecPayload,
   NegativeQuantityPolicy,
   PiecewiseRegime,
   PriceBasis,
@@ -94,6 +96,11 @@ export function ElasticityPage() {
     { min_price: '980', max_price: '1020', elasticity: '-1.65' },
     { min_price: '1020', max_price: null, elasticity: '-2.35' },
   ]);
+  const [elasticityConfigs, setElasticityConfigs] = useState<ElasticityConfig[]>([]);
+  const [loadingConfigs, setLoadingConfigs] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [selectedConfigId, setSelectedConfigId] = useState('');
+  const [configName, setConfigName] = useState('');
 
   const [syncingBasePrice, setSyncingBasePrice] = useState<boolean>(false);
   const [running, setRunning] = useState<boolean>(false);
@@ -119,6 +126,119 @@ export function ElasticityPage() {
   useEffect(() => {
     void loadBonds();
   }, [loadBonds]);
+
+  const loadConfigs = useCallback(async () => {
+    setLoadingConfigs(true);
+    try {
+      const response = await api.listElasticityConfigs(100, 0);
+      setElasticityConfigs(response.items);
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setApiError(err.info);
+      else setApiError({ code: 'CONFIG_LOAD_ERROR', message: 'Failed to load saved elasticity configurations.' });
+    } finally {
+      setLoadingConfigs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadConfigs();
+  }, [loadConfigs]);
+
+  const currentElasticitySpec = (): ElasticitySpecPayload => ({
+    model_type: modelType,
+    price_basis: priceBasis,
+    base_price: basePrice.trim(),
+    base_quantity: baseQuantity.trim(),
+    elasticity_coefficient: modelType === 'PIECEWISE' ? null : elasticityCoeff.trim(),
+    piecewise_regimes: modelType === 'PIECEWISE' ? regimes : [],
+    negative_quantity_policy: negativePolicy,
+    is_calibrated_market_data: false,
+    calibration_note: calibrationNote.trim(),
+  });
+
+  const handleSelectConfig = async (configId: string) => {
+    setSelectedConfigId(configId);
+    if (!configId) {
+      setConfigName('');
+      return;
+    }
+    setApiError(null);
+    try {
+      const config = await api.getElasticityConfig(configId);
+      const spec = config.elasticity_spec;
+      setConfigName(config.name);
+      setModelType(spec.model_type);
+      setPriceBasis(spec.price_basis);
+      setBasePrice(spec.base_price);
+      setBaseQuantity(spec.base_quantity);
+      setElasticityCoeff(spec.elasticity_coefficient ?? '');
+      setNegativePolicy(spec.negative_quantity_policy);
+      setCalibrationNote(spec.calibration_note ?? '');
+      setRegimes(spec.piecewise_regimes ?? []);
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setApiError(err.info);
+      else setApiError({ code: 'CONFIG_LOAD_ERROR', message: 'Failed to retrieve selected configuration.' });
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    setApiError(null);
+    if (configName.trim().length < 2) {
+      setValidationError('Saved configuration name must contain at least two characters.');
+      return;
+    }
+    setSavingConfig(true);
+    try {
+      const config = await api.createElasticityConfig({
+        name: configName.trim(),
+        elasticity_spec: currentElasticitySpec(),
+      });
+      setSelectedConfigId(config.id);
+      setConfigName(config.name);
+      await loadConfigs();
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setApiError(err.info);
+      else setApiError({ code: 'CONFIG_SAVE_ERROR', message: 'Failed to save elasticity configuration.' });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleUpdateConfig = async () => {
+    if (!selectedConfigId) return;
+    setApiError(null);
+    setSavingConfig(true);
+    try {
+      const config = await api.updateElasticityConfig(selectedConfigId, {
+        name: configName.trim(),
+        elasticity_spec: currentElasticitySpec(),
+      });
+      setConfigName(config.name);
+      await loadConfigs();
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setApiError(err.info);
+      else setApiError({ code: 'CONFIG_UPDATE_ERROR', message: 'Failed to update elasticity configuration.' });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleDeleteConfig = async () => {
+    if (!selectedConfigId || !window.confirm(`Delete "${configName}"?`)) return;
+    setApiError(null);
+    setSavingConfig(true);
+    try {
+      await api.deleteElasticityConfig(selectedConfigId);
+      setSelectedConfigId('');
+      setConfigName('');
+      await loadConfigs();
+    } catch (err) {
+      if (err instanceof BondForgeApiError) setApiError(err.info);
+      else setApiError({ code: 'CONFIG_DELETE_ERROR', message: 'Failed to delete elasticity configuration.' });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
 
   const getInstrumentPayload = ():
     | { bond_id: string }
@@ -214,17 +334,7 @@ export function ElasticityPage() {
         settlement_date: settlementDate,
         base_yield: baseYieldDec,
         shock_bps: shocks,
-        elasticity_spec: {
-          model_type: modelType,
-          price_basis: priceBasis,
-          base_price: basePrice.trim(),
-          base_quantity: baseQuantity.trim(),
-          elasticity_coefficient: modelType === 'PIECEWISE' ? null : elasticityCoeff.trim(),
-          piecewise_regimes: modelType === 'PIECEWISE' ? regimes : undefined,
-          negative_quantity_policy: negativePolicy,
-          is_calibrated_market_data: false,
-          calibration_note: calibrationNote.trim() || undefined,
-        },
+        elasticity_spec: currentElasticitySpec(),
         persist: true,
       });
       setResult(res);
@@ -348,6 +458,75 @@ export function ElasticityPage() {
             }
           >
             <form onSubmit={handleSimulate} className="space-y-4">
+              <div className="space-y-2 rounded-md border border-slate-800 bg-[#0b1220] p-3">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+                  <label htmlFor="saved-elasticity-config" className={labelClass}>
+                    Saved Configuration
+                    <select
+                      id="saved-elasticity-config"
+                      value={selectedConfigId}
+                      onChange={(event) => void handleSelectConfig(event.target.value)}
+                      className={`${selectClass} mt-1`}
+                      disabled={loadingConfigs}
+                    >
+                      <option value="">
+                        {loadingConfigs ? 'Loading configurations…' : 'Use current settings'}
+                      </option>
+                      {elasticityConfigs.map((config) => (
+                        <option key={config.id} value={config.id}>{config.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void loadConfigs()}
+                    className={`${secondaryBtnClass} self-end`}
+                    disabled={loadingConfigs}
+                    aria-label="Refresh saved elasticity configurations"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingConfigs ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+                <label htmlFor="elasticity-config-name" className={labelClass}>
+                  Configuration Name
+                  <input
+                    id="elasticity-config-name"
+                    value={configName}
+                    onChange={(event) => setConfigName(event.target.value)}
+                    className={`${inputClass} mt-1`}
+                    maxLength={128}
+                  />
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveConfig()}
+                    disabled={savingConfig}
+                    className={secondaryBtnClass}
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    Save as New
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateConfig()}
+                    disabled={savingConfig || !selectedConfigId}
+                    className={secondaryBtnClass}
+                  >
+                    Update Selected
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteConfig()}
+                    disabled={savingConfig || !selectedConfigId}
+                    className="inline-flex items-center gap-2 rounded-md border border-rose-900/70 px-4 py-2 text-sm text-rose-300 hover:bg-rose-950/30 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected
+                  </button>
+                </div>
+              </div>
+
               {/* Bond source toggle */}
               <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-800 bg-[#0b1220] p-1">
                 <button

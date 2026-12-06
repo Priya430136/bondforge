@@ -52,6 +52,7 @@ class BondForgeRepository:
             name=name,
             weekend_days=weekend_days,
             created_at=now,
+            holidays=[],
         )
         for h_date, desc in holidays:
             model.holidays.append(CalendarHolidayModel(holiday_date=h_date, description=desc))
@@ -229,6 +230,33 @@ class BondForgeRepository:
             )
         return model
 
+    async def update_bond(self, bond_id: uuid.UUID, data: dict[str, Any]) -> BondModel:
+        model = await self.get_bond(bond_id)
+        calendar_id = data.get("calendar_id")
+        if calendar_id is not None:
+            await self.get_calendar(calendar_id)
+
+        for key, value in data.items():
+            setattr(model, key, value)
+        model.updated_at = _utcnow()
+        try:
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError("Updated bond conflicts with an existing bond or database constraint.") from exc
+        return model
+
+    async def delete_bond(self, bond_id: uuid.UUID) -> None:
+        model = await self.get_bond(bond_id)
+        await self.session.delete(model)
+        try:
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError(
+                "Bond cannot be deleted while persisted valuation runs reference it."
+            ) from exc
+
     async def get_bond_with_calendar(self, bond_id: uuid.UUID) -> BondModel:
         """Fetch a registered bond together with its holiday calendar & holidays in one SQL query."""
         stmt = (
@@ -313,6 +341,34 @@ class BondForgeRepository:
                 details={"elasticity_config_id": str(config_id)},
             )
         return model
+
+    async def update_elasticity_config(
+        self,
+        config_id: uuid.UUID,
+        data: dict[str, Any],
+    ) -> ElasticityConfigModel:
+        model = await self.get_elasticity_config(config_id)
+        for key, value in data.items():
+            setattr(model, key, value)
+        try:
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError(
+                f"Elasticity config '{data.get('name')}' conflicts with an existing configuration."
+            ) from exc
+        return model
+
+    async def delete_elasticity_config(self, config_id: uuid.UUID) -> None:
+        model = await self.get_elasticity_config(config_id)
+        await self.session.delete(model)
+        try:
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError(
+                "Elasticity config cannot be deleted while persisted valuation runs reference it."
+            ) from exc
 
     # ------------------------------------------------------------------
     # Valuation Audit Runs & Cash Flows

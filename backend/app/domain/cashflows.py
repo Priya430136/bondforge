@@ -350,8 +350,18 @@ def _compute_remaining_cf_times_impl(
                         cf.accrual_end_date,
                     )
                     cumulative_years = first_frac
+                elif settlement_date < cf.accrual_start_date and period is not None:
+                    # When-issued / settlement before the dated date. Use the
+                    # first coupon period as the ICMA reference interval rather
+                    # than replacing it with ACT/ACT-ISDA.
+                    _, first_frac = icma_subperiod_fraction(
+                        bond,
+                        period,
+                        settlement_date,
+                        cf.accrual_end_date,
+                    )
+                    cumulative_years = first_frac
                 else:
-                    # Settlement before dated_date (when-issued / forward settlement)
                     _, first_frac = year_fraction(
                         settlement_date,
                         cf.payment_date,

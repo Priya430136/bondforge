@@ -1,7 +1,8 @@
-import { useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import {
   Activity,
   Calculator,
+  CalendarDays,
   FileSpreadsheet,
   Landmark,
   LayoutDashboard,
@@ -10,13 +11,18 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { AnalyticsPage } from './pages/AnalyticsPage';
-import { BatchPricingPage } from './pages/BatchPricingPage';
-import { BondsPage } from './pages/BondsPage';
-import { DashboardPage, type NavPage } from './pages/DashboardPage';
-import { ElasticityPage } from './pages/ElasticityPage';
-import { MonitoringPage } from './pages/MonitoringPage';
-import { PricingCalculatorPage } from './pages/PricingCalculatorPage';
+import type { NavPage } from './pages/DashboardPage';
+
+const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage').then((m) => ({ default: m.AnalyticsPage })));
+const BatchPricingPage = lazy(() => import('./pages/BatchPricingPage').then((m) => ({ default: m.BatchPricingPage })));
+const BondsPage = lazy(() => import('./pages/BondsPage').then((m) => ({ default: m.BondsPage })));
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const ElasticityPage = lazy(() => import('./pages/ElasticityPage').then((m) => ({ default: m.ElasticityPage })));
+const MarketDataPage = lazy(() => import('./pages/MarketDataPage').then((m) => ({ default: m.MarketDataPage })));
+const MonitoringPage = lazy(() => import('./pages/MonitoringPage').then((m) => ({ default: m.MonitoringPage })));
+const PricingCalculatorPage = lazy(() =>
+  import('./pages/PricingCalculatorPage').then((m) => ({ default: m.PricingCalculatorPage })),
+);
 
 interface NavItem {
   id: NavPage;
@@ -37,6 +43,12 @@ const NAV_ITEMS: NavItem[] = [
     label: 'Bond Management',
     description: 'Register fixed-income instruments, filter registry, and inspect cash-flow schedules',
     icon: Landmark,
+  },
+  {
+    id: 'market-data',
+    label: 'Market Data',
+    description: 'Create and review holiday calendars and zero-coupon curve snapshots stored by the API',
+    icon: CalendarDays,
   },
   {
     id: 'calculator',
@@ -209,17 +221,22 @@ export default function App() {
             <p className="text-xs text-slate-400">{currentNav.description}</p>
           </div>
 
-          {activePage === 'dashboard' && <DashboardPage onNavigate={handleNavigate} />}
-          {activePage === 'bonds' && <BondsPage onNavigate={handleNavigate} />}
-          {activePage === 'calculator' && (
-            <PricingCalculatorPage initialBondId={selectedBondId} onNavigate={handleNavigate} />
-          )}
-          {activePage === 'analytics' && (
-            <AnalyticsPage initialBondId={selectedBondId} onNavigate={handleNavigate} />
-          )}
-          {activePage === 'batch' && <BatchPricingPage />}
-          {activePage === 'elasticity' && <ElasticityPage />}
-          {activePage === 'monitoring' && <MonitoringPage />}
+          <Suspense
+            fallback={<div className="rounded-md border border-slate-800 bg-slate-900/40 px-4 py-8 text-center text-sm text-slate-400">Loading...</div>}
+          >
+            {activePage === 'dashboard' && <DashboardPage onNavigate={handleNavigate} />}
+            {activePage === 'bonds' && <BondsPage onNavigate={handleNavigate} />}
+            {activePage === 'market-data' && <MarketDataPage />}
+            {activePage === 'calculator' && (
+              <PricingCalculatorPage initialBondId={selectedBondId} onNavigate={handleNavigate} />
+            )}
+            {activePage === 'analytics' && (
+              <AnalyticsPage initialBondId={selectedBondId} onNavigate={handleNavigate} />
+            )}
+            {activePage === 'batch' && <BatchPricingPage />}
+            {activePage === 'elasticity' && <ElasticityPage />}
+            {activePage === 'monitoring' && <MonitoringPage />}
+          </Suspense>
         </main>
       </div>
     </div>

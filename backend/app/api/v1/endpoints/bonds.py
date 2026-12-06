@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.dependencies import PaginationParams, get_pagination_params, get_repository
 from app.api.v1.schemas import (
@@ -20,6 +20,32 @@ from app.infrastructure.db.repositories import BondForgeRepository
 from app.services.pricing_service import bond_model_to_dict, calendar_model_to_spec
 
 router = APIRouter(prefix="/bonds", tags=["Bonds"])
+
+
+def _bond_record(payload: BondSpecIn) -> dict:
+    spec = payload.to_domain()
+    return {
+        "name": spec.name,
+        "isin": spec.isin,
+        "currency": spec.currency,
+        "face_value": spec.face_value,
+        "redemption_value": spec.redemption_value,
+        "coupon_rate": spec.coupon_rate,
+        "coupon_frequency": int(spec.coupon_frequency),
+        "issue_date": spec.issue_date,
+        "dated_date": spec.dated_date,
+        "first_coupon_date": spec.first_coupon_date,
+        "last_coupon_date": spec.last_coupon_date,
+        "maturity_date": spec.maturity_date,
+        "day_count_convention": spec.day_count_convention.value,
+        "compounding_convention": spec.compounding_convention.value,
+        "business_day_convention": spec.business_day_convention.value,
+        "schedule_direction": spec.schedule_direction.value,
+        "adjusted_accrual": spec.adjusted_accrual,
+        "end_of_month": spec.end_of_month,
+        "ex_dividend_days": spec.ex_dividend_days,
+        "calendar_id": payload.calendar_id,
+    }
 
 
 @router.post(
@@ -49,30 +75,7 @@ async def register_bond(
     spec = payload.to_domain(calendar)
     validate_bond_term_sheet(spec)
 
-    model = await repo.create_bond(
-        {
-            "name": spec.name,
-            "isin": spec.isin,
-            "currency": spec.currency,
-            "face_value": spec.face_value,
-            "redemption_value": spec.redemption_value,
-            "coupon_rate": spec.coupon_rate,
-            "coupon_frequency": int(spec.coupon_frequency),
-            "issue_date": spec.issue_date,
-            "dated_date": spec.dated_date,
-            "first_coupon_date": spec.first_coupon_date,
-            "last_coupon_date": spec.last_coupon_date,
-            "maturity_date": spec.maturity_date,
-            "day_count_convention": spec.day_count_convention.value,
-            "compounding_convention": spec.compounding_convention.value,
-            "business_day_convention": spec.business_day_convention.value,
-            "schedule_direction": spec.schedule_direction.value,
-            "adjusted_accrual": spec.adjusted_accrual,
-            "end_of_month": spec.end_of_month,
-            "ex_dividend_days": spec.ex_dividend_days,
-            "calendar_id": payload.calendar_id,
-        }
-    )
+    model = await repo.create_bond(_bond_record(payload))
     return BondResponse(**bond_model_to_dict(model))
 
 
@@ -130,3 +133,46 @@ async def get_bond_details(
 ) -> BondResponse:
     model = await repo.get_bond(bond_id)
     return BondResponse(**bond_model_to_dict(model))
+
+
+@router.put(
+    "/{bond_id}",
+    response_model=BondResponse,
+    responses={
+        404: {"model": ErrorEnvelopeOut, "description": "Bond or referenced calendar not found"},
+        409: {"model": ErrorEnvelopeOut, "description": "Updated bond conflicts with an existing record"},
+        422: {"model": ErrorEnvelopeOut, "description": "Invalid bond term sheet"},
+    },
+    summary="Update a registered bond",
+)
+async def update_bond(
+    bond_id: uuid.UUID,
+    payload: BondSpecIn,
+    repo: BondForgeRepository = Depends(get_repository),
+) -> BondResponse:
+    calendar = (
+        calendar_model_to_spec(await repo.get_calendar(payload.calendar_id))
+        if payload.calendar_id is not None
+        else None
+    )
+    spec = payload.to_domain(calendar)
+    validate_bond_term_sheet(spec)
+    model = await repo.update_bond(bond_id, _bond_record(payload))
+    return BondResponse(**bond_model_to_dict(model))
+
+
+@router.delete(
+    "/{bond_id}",
+    status_code=204,
+    responses={
+        404: {"model": ErrorEnvelopeOut, "description": "Bond instrument not found"},
+        409: {"model": ErrorEnvelopeOut, "description": "Bond is referenced by persisted valuation runs"},
+    },
+    summary="Delete an unreferenced registered bond",
+)
+async def delete_bond(
+    bond_id: uuid.UUID,
+    repo: BondForgeRepository = Depends(get_repository),
+) -> Response:
+    await repo.delete_bond(bond_id)
+    return Response(status_code=204)
